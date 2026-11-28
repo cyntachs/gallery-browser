@@ -226,3 +226,4 @@ __marimo__/
 # project ignores
 config.json
 cache/
+debug_run.cmd
