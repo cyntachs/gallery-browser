@@ -137,7 +137,7 @@ export function makeCard(entry){
     img.className = "block h-full w-full object-contain";
     img.loading = "lazy"; img.decoding = "async"; img.alt = entry.name;
     img.src = thumbUrl(entry.rel);
-    img.onerror = () => { img.onerror = null; img.src = fileUrl(e.rel); };
+    img.onerror = () => { img.onerror = null; img.src = fileUrl(entry.rel); };
     thumb.appendChild(img);
   } else if(entry.kind === "video"){
     // placeholder (always visible when no poster is available)
@@ -233,7 +233,7 @@ export function appendEntries(newOnes){
   let added = 0;
   for(const entry of fresh){
     if(filterLower && !entry.name.toLowerCase().includes(filterLower)) continue;  // matches visible()
-    frag.appendChild(cardFor(e));
+    frag.appendChild(cardFor(entry));
     added++;
   }
   if(added){ empty.hidden = true; grid.appendChild(frag); }
@@ -289,7 +289,7 @@ export function reprimeReady(folders){
       badge.classList.remove("animate-fpvpulse");
       badge.classList.add("opacity-0");
       badge.textContent = "📁";              // back to the plain folder glyph
-      const im = pv.querySelector("img");
+      const im = previewWrapEl.querySelector("img");
       if(im) im.classList.add("hidden");
       continue;
     }

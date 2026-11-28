@@ -4,10 +4,33 @@ Gallery mode needs *every* media file under the root; walking the tree on
 every page load would be slow on large libraries, so the scan result is
 cached in ``cache/scan.json`` and reused until it's older than ``scan_ttl``
 seconds or the root changes.
+
+Since cache format v2 (perf pass P1), the parsed cache and every derived
+filter/sort result also live *in memory*, so a ``/api/gallery`` page fetch
+that differs only by ``offset`` (infinite scroll, sort click, filter
+keystroke) no longer re-reads, re-parses, re-filters or re-sorts the
+multi-MB on-disk cache — it is a sub-millisecond slice:
+
+* the parsed scan is held in ``_mem``; the on-disk file is (re)read only
+  when the in-memory copy is absent, stale for this root, or the file's
+  mtime changed (written by something else) — the file remains a restart
+  optimization;
+* the filtered+sorted list is cached per (entries, filter, kind, sort,
+  direction), the only thing that changes between page fetches is the
+  ``offset`` slice;
+* ``name_l`` (``name.lower()``) is precomputed once at scan time (cache
+  format v2) so filter/sort never call ``.lower()`` again;
+* the disk write (``json.dump`` of the whole cache) runs in a background
+  thread, debounced — it never sits in the request path;
+* stale-while-revalidate: once the TTL expires, requests are answered from
+  the stale cache immediately while a single background thread re-scans,
+  so the periodic refresh is invisible.
 """
 
 import json
 import os
+import sys
+import threading
 import time
 
 from .config import (
@@ -19,9 +42,37 @@ from .config import (
 )
 from .ctime import creation_time
 
+CACHE_VERSION = 2      # v2 entries carry the precomputed `name_l`
+_SORT_CACHE_MAX = 64   # distinct (filter,kind,sort,dir) results to keep
+
+# ---------------------------------------------------------------------------
+# in-memory scan state (perf pass P1)
+# ---------------------------------------------------------------------------
+_mem = None       # {"root","t","entries","mtime","_gen"} — the parsed cache
+_mem_lock = threading.Lock()
+_gen = 0          # bumped on every _mem swap; lets a background disk write
+                  # tell "the state I was writing" from "a newer state"
+
+# (scan generation, filter_lower, kind, sort, direction) -> filtered+sorted
+# list. The generation is unique per installed scan (bumped on every _mem
+# swap, never reused), so a re-scan can never serve a list derived from an
+# older scan; the cache is also cleared on every swap as a second guard.
+_sort_cache = {}
+
+_rescan_lock = threading.Lock()
+_rescan_in_flight = False
+
+_write_lock = threading.Lock()
+_write_queued = False
+
 
 def scan_root(root, max_entries=MAX_SCAN_ENTRIES):
-    """Walk the root tree and return the list of media files (unsorted)."""
+    """Walk the root tree and return the list of media files (unsorted).
+
+    Each entry carries ``name_l`` (``name.lower()``), precomputed once here
+    so the hot filter/sort paths in ``get_gallery()`` never call
+    ``.lower()`` again.
+    """
     entries = []
     stack = [root]
     while stack and len(entries) < max_entries:
@@ -44,8 +95,10 @@ def scan_root(root, max_entries=MAX_SCAN_ENTRIES):
                         continue
                     file_stats = dirent.stat(follow_symlinks=False)
                     rel_path = os.path.relpath(dirent.path, root).replace(os.sep, "/")
+                    name = dirent.name
                     entries.append({
-                        "name": dirent.name,
+                        "name": name,
+                        "name_l": name.lower(),
                         "rel": rel_path,
                         "kind": kind,
                         "size": file_stats.st_size,
@@ -55,7 +108,7 @@ def scan_root(root, max_entries=MAX_SCAN_ENTRIES):
                 except OSError:
                     continue
         stack.extend(subdirs)
-    entries.sort(key=lambda entry: entry["name"].lower())
+    entries.sort(key=lambda entry: entry["name_l"])
     return entries
 
 
@@ -66,27 +119,218 @@ def _gallery_sorted(entries, sort_key, direction):
     or -1 (descending)."""
     if sort_key == "size":
         entries = sorted(entries,
-                         key=lambda entry: (entry.get("size") or 0, entry["name"].lower()))
+                         key=lambda entry: (entry.get("size") or 0, entry["name_l"]))
     elif sort_key == "ctime":
         entries = sorted(entries, key=lambda entry: (
-            (entry.get("ctime") or entry.get("mtime") or 0), entry["name"].lower()))
+            (entry.get("ctime") or entry.get("mtime") or 0), entry["name_l"]))
     elif sort_key == "kind":
         entries = sorted(entries,
-                         key=lambda entry: (entry.get("kind") or "", entry["name"].lower()))
+                         key=lambda entry: (entry.get("kind") or "", entry["name_l"]))
     else:  # name
-        entries = sorted(entries, key=lambda entry: entry["name"].lower())
+        entries = sorted(entries, key=lambda entry: entry["name_l"])
     if direction < 0:
         entries = entries[::-1]
     return entries
 
 
+# ---------------------------------------------------------------------------
+# on-disk cache (restart optimization) — read/write helpers
+# ---------------------------------------------------------------------------
+
+def _cache_file_mtime():
+    try:
+        return os.stat(SCAN_CACHE_PATH).st_mtime
+    except OSError:
+        return None
+
+
+def _load_disk_cache():
+    """Read the on-disk scan cache.
+
+    Returns a fresh state dict ({"root","t","entries","mtime","_gen"}) or
+    None when the file is missing, unreadable, or not a v2 cache.
+    """
+    global _gen
+    try:
+        with open(SCAN_CACHE_PATH, "r", encoding="utf-8") as cache_file:
+            cache = json.load(cache_file)
+    except Exception:
+        return None
+    if (not isinstance(cache, dict) or cache.get("v") != CACHE_VERSION
+            or not isinstance(cache.get("root"), str) or not cache.get("root")
+            or not isinstance(cache.get("entries"), list)):
+        return None
+    try:
+        t = float(cache.get("t", 0))
+    except (TypeError, ValueError):
+        return None
+    # defensive: a hand-edited v2 file must not lack the precomputed key
+    for entry in cache["entries"]:
+        if isinstance(entry, dict):
+            entry.setdefault("name_l", str(entry.get("name", "")).lower())
+    with _mem_lock:
+        _gen += 1
+        gen = _gen
+    return {"root": cache["root"], "t": t, "entries": cache["entries"],
+            "mtime": _cache_file_mtime(), "_gen": gen}
+
+
+def _schedule_disk_write():
+    """Queue a background write of the current in-memory scan cache.
+
+    Debounced: at most one writer thread runs at a time; a scan that lands
+    while a write is in flight is picked up by the writer's completion
+    check (the stale payload is dropped in favour of the newer state).
+    """
+    global _write_queued
+    with _write_lock:
+        if _write_queued:
+            return
+        _write_queued = True
+    with _mem_lock:
+        snapshot = dict(_mem) if _mem is not None else None
+    if snapshot is None:
+        with _write_lock:
+            _write_queued = False
+        return
+    threading.Thread(target=_write_disk_worker, daemon=True,
+                     name="gallery-cache-write",
+                     args=(snapshot["root"], snapshot["t"], snapshot["entries"],
+                           snapshot["_gen"])).start()
+
+
+def _write_disk_worker(root, t, entries, gen):
+    """Background ``json.dump`` of the scan cache (atomic via a .part file).
+
+    A ~560 ms ``json.dump`` must never sit in the request path, so this
+    runs on a worker thread. If the in-memory state changed while the
+    write was in flight, the *current* state is written next instead.
+    """
+    global _write_queued
+    try:
+        ensure_cache_dirs()
+        tmp_path = SCAN_CACHE_PATH + ".part"
+        with open(tmp_path, "w", encoding="utf-8") as cache_file:
+            json.dump({"v": CACHE_VERSION, "root": root, "t": t,
+                       "entries": entries}, cache_file)
+        os.replace(tmp_path, SCAN_CACHE_PATH)
+        written_mtime = os.stat(SCAN_CACHE_PATH).st_mtime
+    except Exception as exc:
+        sys.stderr.write("scan cache write failed: %r\n" % (exc,))
+        with _write_lock:
+            _write_queued = False
+        return
+    with _mem_lock:
+        current = _mem
+        if current is not None and current["_gen"] == gen:
+            current["mtime"] = written_mtime   # our own write — do not mistake
+            current = None                     # it for an external file change
+        elif current is not None:
+            current = dict(current)            # a newer scan replaced us
+    if current is not None:
+        _write_queued = True                   # keep the slot, write newer state
+        threading.Thread(target=_write_disk_worker, daemon=True,
+                         name="gallery-cache-write",
+                         args=(current["root"], current["t"], current["entries"],
+                               current["_gen"])).start()
+        return
+    with _write_lock:
+        _write_queued = False
+
+
+def _rescan_async(root):
+    """Start at most one background re-scan of ``root`` (stale-while-revalidate)."""
+    global _rescan_in_flight
+    with _rescan_lock:
+        if _rescan_in_flight:
+            return
+        _rescan_in_flight = True
+    threading.Thread(target=_rescan_worker, args=(root,), daemon=True,
+                     name="gallery-rescan").start()
+
+
+def _rescan_worker(root):
+    global _rescan_in_flight, _mem, _gen
+    try:
+        entries = scan_root(root)
+        t = time.time()
+        with _mem_lock:
+            if _mem is not None and _mem["root"] != root:
+                return          # root changed while scanning — drop the result
+            _gen += 1
+            _mem = {"root": root, "t": t, "entries": entries,
+                    "mtime": _cache_file_mtime(), "_gen": _gen}
+            _sort_cache.clear()
+        _schedule_disk_write()
+    except Exception as exc:
+        sys.stderr.write("gallery background rescan failed: %r\n" % (exc,))
+    finally:
+        with _rescan_lock:
+            _rescan_in_flight = False
+
+
+def _load_entries(root, now, ttl):
+    """Return (parsed in-memory entry list, scan generation) for ``root``.
+
+    The generation is unique per installed scan state; callers use it to key
+    per-scan caches (see ``_sort_cache``). It is read together with the entry
+    list under ``_mem_lock``, so the two can never drift apart.
+
+    Precedence: fresh in-memory state → in-memory state (stale: served now,
+    background re-scan) → on-disk cache (restart optimization, same stale
+    handling) → synchronous full scan (first run, unknown root, or the
+    cache file was removed/rewritten externally).
+    """
+    global _mem, _gen
+    with _mem_lock:
+        mem = _mem
+    if mem is not None and mem["root"] == root:
+        if _cache_file_mtime() != mem["mtime"]:
+            # the file changed under us (external write or deletion) —
+            # re-derive the state from disk below
+            with _mem_lock:
+                _mem = None
+                _sort_cache.clear()
+        else:
+            if now - mem["t"] < ttl:
+                return mem["entries"], mem["_gen"]
+            _rescan_async(root)        # stale-while-revalidate
+            return mem["entries"], mem["_gen"]
+
+    disk = _load_disk_cache()
+    if disk is None or disk["root"] != root:
+        # nothing to serve (or the cache belongs to another root): the first
+        # request for this root pays the full scan — same as before the
+        # perf pass, minus the synchronous json.dump.
+        entries = scan_root(root)
+        t = time.time()
+        with _mem_lock:
+            _gen += 1
+            _mem = {"root": root, "t": t, "entries": entries,
+                    "mtime": _cache_file_mtime(), "_gen": _gen}
+            _sort_cache.clear()
+            gen = _gen
+        _schedule_disk_write()
+        return entries, gen
+
+    with _mem_lock:
+        _mem = disk
+        _sort_cache.clear()
+    if now - disk["t"] < ttl:
+        return disk["entries"], disk["_gen"]
+    _rescan_async(root)                # stale on-disk cache: serve + refresh
+    return disk["entries"], disk["_gen"]
+
+
 def get_gallery(root, filter_text="", offset=0, limit=300,
                 sort="name", direction=1, kind="all"):
-    """Return (entries_page, total). Uses an on-disk scan cache.
+    """Return (entries_page, total). Uses the in-memory scan cache.
 
     Sorting, text filtering and the media-type filter are applied to the
     *entire* set before pagination, so every page is ordered and filtered
-    consistently.
+    consistently. The filter+sort result is cached per
+    (entries, filter, kind, sort, direction), so page fetches that differ
+    only by ``offset`` (infinite scroll) are a plain slice.
 
     `direction` is 1 (ascending) or -1 (descending); `kind` is
     all | image | video; `filter_text` is matched case-insensitively
@@ -94,41 +338,43 @@ def get_gallery(root, filter_text="", offset=0, limit=300,
     """
     now = time.time()
     cache_ttl = float(get_config().get("scan_ttl", 60))
-    cache = None
-    try:
-        with open(SCAN_CACHE_PATH, "r", encoding="utf-8") as cache_file:
-            cache = json.load(cache_file)
-    except Exception:
-        cache = None
-    if (cache and cache.get("v") == 1 and cache.get("root") == root
-            and now - float(cache.get("t", 0)) < cache_ttl
-            and isinstance(cache.get("entries"), list)):
-        all_entries = cache["entries"]
-    else:
-        all_entries = scan_root(root)
-        try:
-            ensure_cache_dirs()
-            with open(SCAN_CACHE_PATH, "w", encoding="utf-8") as cache_file:
-                json.dump({"v": 1, "root": root, "t": now,
-                           "entries": all_entries}, cache_file)
-        except Exception:
-            pass
+    entries, scan_gen = _load_entries(root, now, cache_ttl)
 
-    if filter_text:
-        filter_lower = filter_text.lower()
-        all_entries = [entry for entry in all_entries
-                       if filter_lower in entry["name"].lower()]
-    if kind in ("image", "video"):
-        all_entries = [entry for entry in all_entries if entry.get("kind") == kind]
-    all_entries = _gallery_sorted(all_entries, sort, direction)
+    filter_lower = filter_text.lower() if filter_text else ""
+    key = (scan_gen, filter_lower, kind, sort, direction)
+    ordered = _sort_cache.get(key)
+    if ordered is None:
+        filtered = entries
+        if filter_lower:
+            filtered = [entry for entry in filtered
+                        if filter_lower in entry["name_l"]]
+        if kind in ("image", "video"):
+            filtered = [entry for entry in filtered
+                        if entry.get("kind") == kind]
+        ordered = _gallery_sorted(filtered, sort, direction)
+        if len(_sort_cache) >= _SORT_CACHE_MAX:
+            _sort_cache.clear()      # bound growth from filter keystrokes
+        _sort_cache[key] = ordered
 
-    total = len(all_entries)
+    total = len(ordered)
     offset = max(0, min(int(offset), total))
     limit = max(1, min(int(limit), 2000))
-    return all_entries[offset:offset + limit], total
+    page = ordered[offset:offset + limit]
+    # name_l is internal bookkeeping — keep it out of the wire format
+    return [{k: v for k, v in entry.items() if k != "name_l"} for entry in page], total
 
 
 def clear_scan_cache():
+    """Drop the in-memory scan state and delete the on-disk cache file.
+
+    Called when the root changes. A background write already in flight may
+    recreate the file; a load for the new root treats the old-root cache as
+    unusable, so that is harmless.
+    """
+    global _mem
+    with _mem_lock:
+        _mem = None
+        _sort_cache.clear()
     try:
         os.remove(SCAN_CACHE_PATH)
     except OSError:
