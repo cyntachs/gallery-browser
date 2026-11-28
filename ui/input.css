@@ -1,0 +1,12 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  /* The lightbox (#lb) and settings overlay (#settings) are flex containers
+     that are toggled with the HTML `hidden` attribute. Tailwind's own
+     `.flex` utility would win over the plain [hidden] rule from preflight
+     (utilities come after base), so pin the attribute back in with
+     !important — same effect as the old #lb[hidden]{display:none}. */
+  [hidden] { display: none !important; }
+}

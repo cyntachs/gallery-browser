@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gallery Browser</title>
+<link rel="icon" href="data:,">
+<!-- Compiled with Tailwind CSS (build: npm run build, see package.json). -->
+<link rel="stylesheet" href="/tailwind.css">
+</head>
+<body class="min-h-screen bg-ink font-sans text-sm leading-[1.45] text-mist antialiased">
+<header class="sticky top-0 z-20 flex flex-wrap items-center gap-2.5 border-b border-line bg-panel px-4 py-2.5">
+  <div class="whitespace-nowrap text-[15px] font-bold tracking-[0.2px]">◧ Gallery<b class="text-acc">.</b></div>
+  <div class="nav flex gap-1">
+    <button id="backbtn" title="back (Alt+←)" disabled
+      class="cursor-pointer rounded-lg border border-line bg-panel2 px-[11px] py-1.5 text-mist hover:border-acc disabled:cursor-default disabled:opacity-35 disabled:hover:border-line">←</button>
+    <button id="fwdbtn" title="forward (Alt+→)" disabled
+      class="cursor-pointer rounded-lg border border-line bg-panel2 px-[11px] py-1.5 text-mist hover:border-acc disabled:cursor-default disabled:opacity-35 disabled:hover:border-line">→</button>
+  </div>
+  <nav id="crumbs" class="flex min-w-0 flex-wrap items-center gap-0.5"></nav>
+  <div class="flex-1"></div>
+  <input id="search" type="search" placeholder="filter…" autocomplete="off"
+         class="w-[170px] rounded-lg border border-line bg-panel2 px-2.5 py-1.5 text-mist outline-none focus:border-acc">
+  <select id="kindsel" title="media type (Gallery mode)" style="display:none"
+          class="rounded-lg border border-line bg-panel2 px-2 py-1.5 text-mist outline-none">
+    <option value="all">all media</option>
+    <option value="image">images only</option>
+    <option value="video">videos only</option>
+  </select>
+  <select id="sort"
+          class="rounded-lg border border-line bg-panel2 px-2 py-1.5 text-mist outline-none">
+    <option value="name">name</option>
+    <option value="ctime">created</option>
+    <option value="size">size</option>
+    <option value="kind">type</option>
+  </select>
+  <button id="dirbtn" title="toggle sort direction"
+    class="cursor-pointer rounded-lg border border-line bg-panel2 px-[11px] py-1.5 text-mist hover:border-acc">↑</button>
+  <div class="views flex overflow-hidden rounded-lg border border-line bg-panel2">
+    <button id="v-browse"
+      class="cursor-pointer border-0 bg-acc px-3 py-1.5 font-semibold text-[#08111f]">Browse</button>
+    <button id="v-gallery"
+      class="cursor-pointer border-0 bg-transparent px-3 py-1.5 text-dim">Gallery</button>
+  </div>
+  <button id="settingsbtn" title="settings"
+    class="cursor-pointer rounded-lg border border-line bg-panel2 px-[11px] py-1.5 text-mist hover:border-acc">⚙</button>
+  <button id="rootbtn" title="click to change root directory"
+    class="max-w-[320px] cursor-pointer truncate whitespace-nowrap rounded-lg border border-line bg-panel2 px-2.5 py-1.5 text-dim hover:text-mist">root…</button>
+</header>
+<div id="status" class="px-4 py-2.5 text-[12.5px] text-dim"></div>
+<main class="relative px-4 pb-[30px] pt-2.5">
+  <div id="grid"
+    class="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(190px,1fr))] max-[640px]:[grid-template-columns:repeat(auto-fill,minmax(140px,1fr))]"></div>
+  <div id="empty" class="px-5 py-[60px] text-center text-dim" hidden>
+    <div class="mb-2.5 text-[40px]">🗀</div>
+    <div id="emptytext">Nothing here.</div>
+  </div>
+  <!-- "loading more…" bar (Gallery pagination; toggled by core.js
+       setMoreLoading). A slim bar, not the overlay: the grid stays
+       visible and only the bottom edge is busy. -->
+  <div id="loadingmore" class="flex items-center justify-center gap-2 py-3 text-[12.5px] text-dim" hidden>
+    <span class="inline-block h-[16px] w-[16px] animate-spin rounded-full border-2 border-line border-t-acc" aria-hidden="true"></span>
+    loading more…
+  </div>
+  <div id="sentinel" class="h-0.5"></div>
+  <!-- Loading overlay (toggled by core.js setLoading): shown while
+       /api/browse or /api/gallery is in flight, most visible on folders
+       with many subfolders. pointer-events-none so it reports without
+       trapping the pointer; the header stays fully usable above it. -->
+  <div id="loading" class="pointer-events-none absolute inset-0 z-[10] flex items-center justify-center bg-ink/55" hidden>
+    <div class="flex items-center gap-2.5 rounded-xl border border-line bg-panel px-4 py-3 shadow-[0_18px_50px_rgba(0,0,0,0.5)]">
+      <span class="inline-block h-[18px] w-[18px] animate-spin rounded-full border-2 border-line border-t-acc" aria-hidden="true"></span>
+      <span data-loadtext class="text-[13px] text-mist">Loading…</span>
+    </div>
+  </div>
+</main>
+
+<div id="lb" class="fixed inset-0 z-50 flex flex-col bg-[rgba(5,7,10,0.93)]" hidden>
+  <div id="lbbar" class="flex items-center gap-2.5 px-3.5 py-2.5">
+    <button id="lbprev" title="previous (←)"
+      class="cursor-pointer rounded-lg border border-line bg-panel2 px-3.5 py-1.5 text-mist hover:border-acc">‹</button>
+    <button id="lbnext" title="next (→)"
+      class="cursor-pointer rounded-lg border border-line bg-panel2 px-3.5 py-1.5 text-mist hover:border-acc">›</button>
+    <span id="lbidx" class="text-[13px] text-dim"></span>
+    <div id="lbname" class="min-w-0 flex-1 truncate text-[13px] text-dim"></div>
+    <button id="lbclose" title="close (Esc)"
+      class="cursor-pointer border-0 bg-transparent px-2 py-1 text-[22px] text-dim hover:text-mist">✕</button>
+  </div>
+  <div id="lbbody" class="flex min-h-0 flex-1 items-center justify-center px-3"></div>
+  <div id="lbcap" class="px-3.5 py-2 text-center text-xs text-dim"></div>
+</div>
+
+<div id="settings" class="fixed inset-0 z-[60] flex items-center justify-center bg-[rgba(5,7,10,0.65)] p-4" hidden>
+  <div class="w-[min(440px,94vw)] rounded-xl border border-line bg-panel px-5 py-[18px] shadow-[0_18px_50px_rgba(0,0,0,0.5)]">
+    <h3 class="mb-1.5 text-[15px] font-bold">Settings</h3>
+    <label class="my-3 flex cursor-pointer items-start gap-2.5">
+      <input type="checkbox" id="set-scroll" class="mt-[3px] accent-acc">
+      <span class="flex-1">Preserve scroll position when navigating between folders</span>
+    </label>
+    <label class="my-3 flex cursor-pointer items-start gap-2.5">
+      <input type="checkbox" id="set-path" class="mt-[3px] accent-acc">
+      <span class="flex-1">Show the full directory path in the header (off = folder name only)</span>
+    </label>
+    <label class="my-3 flex cursor-pointer items-start gap-2.5">
+      <input type="checkbox" id="set-fp" class="mt-[3px] accent-acc">
+      <span class="flex-1">Show folder content previews in Browse (turn off on weaker hardware)</span>
+    </label>
+    <div class="mt-2.5 text-xs text-dim">
+      Saved to <code class="rounded-[5px] border border-line bg-panel2 px-[5px] py-px">config.json</code> next to the program.
+    </div>
+    <div class="mt-3.5 flex justify-end">
+      <button id="set-close"
+        class="cursor-pointer rounded-lg border border-line bg-panel2 px-3.5 py-1.5 text-mist hover:border-acc">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- UI code is split into ES modules under js/; app.js is the entry
+     module. Modules run after the DOM is parsed (like defer used to). -->
+<script type="module" src="/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,849 @@
+"""HTTP layer: request routing, file streaming, and web UI asset serving.
+
+Endpoints
+  GET  /                  the web UI (index.html from src/webui)
+  GET  /tailwind.css      UI stylesheet (compiled Tailwind CSS; build: npm run build)
+  GET  /js/core.js  etc. UI application modules (ES modules; entry point is
+                         /js/app.js, which imports the rest)
+  GET  /api/info          server version, root, ffmpeg availability
+  GET  /api/config        full config incl. user settings
+  POST /api/config        change root_dir and/or user settings
+  GET  /api/browse        one folder's entries (dirs + media)
+  GET  /api/gallery       a page of the full media set (server-side sorted)
+  GET  /thumb             generated or pass-through thumbnail
+  GET  /preview           one composite folder-preview image (browse tiles)
+  GET  /api/preview-status  generation status of a folder's child previews
+  GET  /file              the full file, with HTTP Range support
+"""
+
+import json
+import mimetypes
+import os
+import queue
+import re
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from .config import (
+    CACHE_DIR,
+    VERSION,
+    WEBUI_DIR,
+    MIME_BY_EXT,
+    ensure_cache_dirs,
+    get_config,
+    kind_of,
+    merge_settings,
+    root_real,
+    safe_resolve,
+    save_config,
+    set_root,
+)
+from .ctime import creation_time
+from .preview import COMP_DIR, composite_exists, composite_path, generate_composite
+from .scan import clear_scan_cache, get_gallery
+from .thumbnails import FFMPEG, generate_thumb
+
+# ---------------------------------------------------------------------------
+# folder content previews (browse-mode tiles)
+# ---------------------------------------------------------------------------
+# The (folder -> up to 4 newest media) list is computed once and cached in
+# cache/folder_previews.json, keyed by the folder's own mtime — adding,
+# removing or renaming an entry inside the folder bumps that mtime and
+# invalidates the entry automatically. When a folder is first seen, a
+# background thread builds the folder's *composite* preview image (a single
+# 16:10 JPEG containing up to 4 frames, see preview.py), so each tile costs
+# the client exactly one tiny request and the browse response itself never
+# blocks on generation.
+_PREVIEW_CACHE_PATH = os.path.join(CACHE_DIR, "folder_previews.json")
+_preview_lock = threading.Lock()
+_preview_cache = {}   # folder path -> {"mtime": int, "items": [...], "warmed": bool}
+_warming = set()      # folders queued or in-flight in the warm-up pool
+
+
+def _load_preview_cache():
+    global _preview_cache
+    try:
+        with open(_PREVIEW_CACHE_PATH, "r", encoding="utf-8") as cache_file:
+            data = json.load(cache_file)
+        if isinstance(data, dict):
+            _preview_cache = {folder: entry for folder, entry in data.items()
+                              if isinstance(entry, dict)
+                              and isinstance(entry.get("items"), list)}
+    except Exception:
+        _preview_cache = {}
+
+
+def _save_preview_cache():
+    """Persist the in-memory preview list (optimization only).
+
+    Takes a snapshot under _preview_lock and writes it outside the lock, so
+    it never blocks the request path on I/O and never iterates a dict while
+    another thread mutates it.  The file is only read back on next start; the
+    composites it points at live in cache/fpcomp/ regardless.
+    """
+    try:
+        ensure_cache_dirs()
+        with _preview_lock:
+            data = dict(_preview_cache)
+        with open(_PREVIEW_CACHE_PATH, "w", encoding="utf-8") as cache_file:
+            json.dump(data, cache_file)
+    except Exception:
+        pass  # the cache is an optimization only
+
+
+# ---------------------------------------------------------------------------
+# Debounced persistence of the preview list.
+#
+# _current_items() runs once per sub-folder tile, so a folder with many
+# children means hundreds of calls per single browse request.  The old code
+# re-wrote the whole (growing) JSON cache on *every* one of those calls — an
+# O(n^2) burst of disk I/O that ran synchronously in the request the UI was
+# waiting on, and was the dominant cost of opening a folder with many
+# sub-folders.  Now the request path only updates the in-memory dict and
+# flags it dirty; one daemon saver thread flushes to disk at most once per
+# _PREVIEW_SAVE_INTERVAL seconds, coalescing a whole request's updates into a
+# single write.  Because the cache is an optimization (the composites it
+# references are already on disk), a skipped/lost flush is harmless.
+_PREVIEW_SAVE_INTERVAL = 1.0
+_preview_dirty = False
+_preview_dirty_lock = threading.Lock()
+_preview_saver_started = False
+
+
+def _mark_preview_dirty():
+    """Flag the preview cache for persistence and lazily start the saver.
+    Never blocks on I/O — safe to call from the request path and workers."""
+    global _preview_dirty, _preview_saver_started
+    with _preview_dirty_lock:
+        _preview_dirty = True
+        if _preview_saver_started:
+            return
+        _preview_saver_started = True
+    threading.Thread(target=_preview_saver_loop, name="preview-save",
+                     daemon=True).start()
+
+
+def _preview_saver_loop():
+    """Singleton daemon: persist the preview cache at most once per interval
+    whenever it is dirty."""
+    global _preview_dirty
+    while True:
+        time.sleep(_PREVIEW_SAVE_INTERVAL)
+        with _preview_dirty_lock:
+            if not _preview_dirty:
+                continue
+            _preview_dirty = False
+        _save_preview_cache()
+
+
+def _compute_folder_preview(folder_path, root, limit):
+    """Up to `limit` most recently modified media files directly inside `folder_path`."""
+    items = []
+    try:
+        with os.scandir(folder_path) as scandir_iter:
+            for entry in scandir_iter:
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    kind = kind_of(entry.name)
+                    if kind not in ("image", "video"):
+                        continue
+                    file_stats = entry.stat(follow_symlinks=False)
+                    rel_path = os.path.relpath(entry.path, root).replace(os.sep, "/")
+                    items.append({"rel": rel_path, "kind": kind,
+                                  "mtime": int(file_stats.st_mtime)})
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    items.sort(key=lambda item: item["mtime"], reverse=True)
+    return items[:limit]
+
+
+def _reset_preview_state():
+    """Drop all in-memory preview state after a runtime root change.
+
+    The cache is keyed by *absolute* folder paths, so old-root entries can't
+    collide with the new root — but they'd just linger (memory + the on-disk
+    folder_previews.json + stale composites) until the 1024-entry cap kicks
+    in.  In-flight warm jobs are drained; any that already ran are harmless
+    (idempotent builders, keys that no longer match live requests).
+    """
+    global _preview_cache
+    with _preview_lock:
+        _preview_cache = {}
+        _warming.clear()
+    while True:   # discard queued-but-unstarted warm jobs
+        try:
+            _warm_queue.get_nowait()
+        except queue.Empty:
+            break
+    try:
+        os.remove(_PREVIEW_CACHE_PATH)
+    except OSError:
+        pass
+    try:
+        for name in os.listdir(COMP_DIR):
+            try:
+                os.remove(os.path.join(COMP_DIR, name))
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _warm_worker():
+    """One pool worker: drain (folder, root, items) jobs and build each
+    composite.  generate_composite() is idempotent and per-output locked, so
+    it is safe to run alongside on-demand /preview requests for the same
+    folder."""
+    while True:
+        job = _warm_queue.get()
+        if job is None:            # shutdown sentinel (reserved)
+            _warm_queue.task_done()
+            break
+        try:
+            # Unpack inside the try: a malformed job must raise, not kill
+            # the worker (the pool never heals) and strand the folder in
+            # _warming forever.
+            full, root, items = job
+            # The composite is displayed in a ~190-250 CSS px card; the
+            # preview_width default (480 px) keeps it sharp on retina screens
+            # while staying a few KB even for big originals.
+            width = int(get_config()["preview_width"])
+            generate_composite(full, items, root, width)
+        except Exception:
+            pass  # the composite is an optimization — never fatal
+        finally:
+            if isinstance(job, (tuple, list)) and job:
+                job_folder = job[0]
+                with _preview_lock:
+                    _warming.discard(job_folder)
+                    cache_entry = _preview_cache.get(job_folder)
+                    if cache_entry:
+                        cache_entry["warmed"] = True
+            _mark_preview_dirty()
+            _warm_queue.task_done()
+
+
+_warm_queue = queue.Queue()
+_warm_pool = []
+_warm_pool_lock = threading.Lock()
+_WARM_WORKERS_MAX = 8
+
+
+def _ensure_warm_pool():
+    """Start the fixed-size composite warm-up pool (once, lazily).
+
+    Concurrency is bounded to ~the CPU count (capped) so a folder with many
+    children can't start hundreds of ffmpeg builds at once — the old
+    one-thread-per-folder design saturated CPU/disk and made previews take a
+    very long time to finish.  Enqueueing work (below) is always cheap; the
+    pool drains it in the background.
+    """
+    global _warm_pool
+    with _warm_pool_lock:
+        if _warm_pool:
+            return
+        worker_count = max(2, min(_WARM_WORKERS_MAX, os.cpu_count() or 2))
+        _warm_pool = [threading.Thread(target=_warm_worker,
+                                       name="preview-warm-%d" % worker_index,
+                                       daemon=True)
+                      for worker_index in range(worker_count)]
+        for worker in _warm_pool:
+            worker.start()
+
+
+def _current_items(full, root, limit=4):
+    """Preview list for `full`, mtime-aware: recomputed when the folder's
+    mtime changed (files added/removed/renamed).  No warm-up side effects;
+    safe to call from read-only endpoints."""
+    try:
+        folder_mtime = int(os.stat(full).st_mtime)
+    except OSError:
+        return []
+    with _preview_lock:
+        cache_entry = _preview_cache.get(full)
+        if cache_entry is not None and cache_entry.get("mtime") == folder_mtime:
+            items = list(cache_entry.get("items") or [])
+        else:
+            items = _compute_folder_preview(full, root, limit)
+            if len(_preview_cache) > 1024:      # keep the cache file bounded
+                _preview_cache.clear()
+            _preview_cache[full] = {"mtime": folder_mtime, "items": items,
+                                    "warmed": False}
+            _mark_preview_dirty()   # debounced — coalesced, not per-folder
+    return items
+
+
+def _folder_preview(full, root, limit=4):
+    """Cached preview list for a Browse tile (cheap, non-recursive peek).
+
+    Returns [] on any error. The first sighting of a folder spawns a
+    background composite build; the browse response itself never blocks on
+    generation, and repeat visits are served from the cache.
+    """
+    items = _current_items(full, root, limit)
+    if not items:
+        return items
+    spawn = False
+    with _preview_lock:
+        # Warm unless this folder's composite already exists for the
+        # *current* preview width.  Checking the actual cache file (rather
+        # than only the flag in folder_previews.json) self-heals old cache
+        # formats from before composites existed and re-warms after a
+        # preview_width change or a cleared cache/ directory.
+        preview_width = int(get_config()["preview_width"])
+        # Without ffmpeg a composite can never exist, so queueing the build
+        # (which returns immediately) would just re-run on every visit.
+        if (FFMPEG and full not in _warming
+                and not composite_exists(full, items, preview_width)):
+            _warming.add(full)
+            spawn = True
+    if spawn:
+        _ensure_warm_pool()
+        _warm_queue.put((full, root, items))
+    return items
+
+
+_load_preview_cache()
+
+
+_CONN_ERRORS = (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)
+
+
+def _image_ctype(path, default="image/jpeg"):
+    """A real MIME type for an image file, by extension (with a
+    mimetypes fallback). Used for originals served un-downscaled."""
+    ext = os.path.splitext(path)[1].lower()
+    return (MIME_BY_EXT.get(ext)
+            or mimetypes.guess_type(path)[0]
+            or default)
+
+# web UI assets: fixed names only (no user-controlled paths). The UI code
+# is split into ES modules under webui/js/ (entry: app.js, which imports
+# the rest by relative path), so each module gets its own fixed route.
+WEBUI_ASSETS = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/tailwind.css": ("tailwind.css", "text/css; charset=utf-8"),
+    "/js/core.js": ("js/core.js", "text/javascript; charset=utf-8"),
+    "/js/media.js": ("js/media.js", "text/javascript; charset=utf-8"),
+    "/js/cards.js": ("js/cards.js", "text/javascript; charset=utf-8"),
+    "/js/browse.js": ("js/browse.js", "text/javascript; charset=utf-8"),
+    "/js/lightbox.js": ("js/lightbox.js", "text/javascript; charset=utf-8"),
+    "/js/app.js": ("js/app.js", "text/javascript; charset=utf-8"),
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "GalleryBrowser/" + VERSION
+
+    # -- helpers ------------------------------------------------------------
+
+    def log_message(self, fmt, *args):  # keep stderr quiet except on errors
+        if " 4" in str(args) or " 5" in str(args):
+            sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    def _send(self, code, body=b"", content_type="application/json; charset=utf-8",
+              extra_headers=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        # Announce the close when the server is going to drop the connection
+        # anyway (unread request body, mid-stream failure): the client must
+        # not reuse the socket, and HTTP/1.1 is keep-alive by default.
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        # Only add the default when extra_headers doesn't already set
+        # Cache-Control: two contradictory headers (e.g. no-store + public)
+        # would combine per RFC 9110 and no-store would silently defeat the
+        # cache.
+        if not extra_headers or "Cache-Control" not in extra_headers:
+            self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for header_name, header_value in extra_headers.items():
+                self.send_header(header_name, header_value)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _error(self, code, msg):
+        self._send(code, {"error": msg})
+
+    def _json_body(self):
+        try:
+            content_length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            return None          # malformed Content-Length → caller sends 400
+        if content_length <= 0:
+            return {}
+        if content_length > (1 << 20):
+            # Don't parse bodies this large — and don't leave them unread on
+            # the socket either: leftover body bytes would be parsed as the
+            # next request on the keep-alive connection and desync it.
+            self.close_connection = True
+            return None
+        raw = self.rfile.read(content_length)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None
+
+    # -- routing ------------------------------------------------------------
+
+    def do_GET(self):
+        try:
+            self._route_get()
+        except _CONN_ERRORS:
+            self.close_connection = True
+        except Exception as exc:
+            # Log the detail server-side; don't echo it to the client.
+            sys.stderr.write("unhandled error: %r\n" % (exc,))
+            self.close_connection = True   # headers may be half-sent
+            try:
+                self._error(500, "internal error")
+            except Exception:
+                pass
+
+    def do_POST(self):
+        try:
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/config":
+                self._api_config_post()
+                return
+            # The request body (if any) is left unread, so the connection
+            # must not be reused: the leftover bytes would be parsed as the
+            # next request and desync the keep-alive stream.
+            self.close_connection = True
+            self._error(404, "not found")
+        except _CONN_ERRORS:
+            self.close_connection = True
+        except Exception as exc:
+            # Log the detail server-side; don't echo it to the client.
+            sys.stderr.write("unhandled error: %r\n" % (exc,))
+            self.close_connection = True   # headers may be half-sent
+            try:
+                self._error(500, "internal error")
+            except Exception:
+                pass
+
+    def _route_get(self):
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        path = (query.get("path") or [""])[0]
+        url_path = parsed.path
+
+        if url_path in WEBUI_ASSETS:
+            self._api_webui(url_path)
+            return
+
+        if url_path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+
+        if url_path == "/api/info":
+            config = get_config()
+            self._send(200, {
+                "version": VERSION,
+                "root_dir": config["root_dir"],
+                "ffmpeg": bool(FFMPEG),
+                "thumb_width": int(config["thumb_width"]),
+                "preview_width": int(config["preview_width"]),
+                "settings": config["settings"],
+            })
+            return
+
+        if url_path == "/api/config":
+            config = get_config()
+            self._send(200, {key: config[key]
+                             for key in ("root_dir", "host", "port",
+                                         "thumb_width", "preview_width",
+                                         "scan_ttl", "image_downscale",
+                                         "settings")})
+            return
+
+        if url_path == "/api/browse":
+            preview = (query.get("preview") or ["1"])[0] == "1"
+            self._api_browse(path, preview)
+            return
+
+        if url_path == "/api/gallery":
+            filter_text = (query.get("filter") or [""])[0].strip()
+            try:
+                offset = int((query.get("offset") or ["0"])[0])
+                limit = int((query.get("limit") or ["300"])[0])
+            except (TypeError, ValueError):
+                self._error(400, "offset and limit must be integers")
+                return
+            sort = (query.get("sort") or ["name"])[0]
+            kind = (query.get("kind") or ["all"])[0]
+            if kind not in ("all", "image", "video"):
+                kind = "all"
+            try:
+                direction = int((query.get("dir") or ["1"])[0])
+            except (TypeError, ValueError):
+                direction = 1
+            try:
+                entries, total = get_gallery(
+                    root_real(), filter_text, offset, limit, sort,
+                    direction, kind)
+            except Exception as exc:
+                sys.stderr.write("gallery scan failed: %r\n" % (exc,))
+                self._error(500, "gallery scan failed")
+                return
+            self._send(200, {"entries": entries, "total": total})
+            return
+
+        if url_path == "/thumb":
+            self._api_thumb(path, query)
+            return
+
+        if url_path == "/preview":
+            self._api_preview(path)
+            return
+
+        if url_path == "/api/preview-status":
+            self._api_preview_status(path)
+            return
+
+        if url_path == "/file":
+            self._api_file(path)
+            return
+
+        self._error(404, "not found")
+
+    # -- endpoints ------------------------------------------------------------
+
+    def _api_webui(self, url_path):
+        """Serve one of the fixed web UI assets from src/webui."""
+        name, content_type = WEBUI_ASSETS[url_path]
+        asset_path = os.path.realpath(os.path.join(WEBUI_DIR, name))
+        if not asset_path.startswith(os.path.realpath(WEBUI_DIR) + os.sep) \
+                or not os.path.isfile(asset_path):
+            self._error(404, "web asset missing (incomplete install?)")
+            return
+        try:
+            with open(asset_path, "rb") as asset_file:
+                body = asset_file.read()
+        except OSError:
+            self._error(404, "web asset missing (incomplete install?)")
+            return
+        self._send(200, body, content_type)
+
+    def _api_config_post(self):
+        """Update root_dir and/or user settings; persist to config.json."""
+        data = self._json_body()
+        if data is None:
+            self._error(400, "invalid JSON")
+            return
+        if not isinstance(data, dict):
+            self._error(400, "body must be a JSON object")
+            return
+        changed = False
+
+        root = (data.get("root_dir") or "").strip()
+        if root:
+            if not os.path.isdir(root):
+                self._error(400, "directory does not exist")
+                return
+            set_root(root)
+            clear_scan_cache()
+            _reset_preview_state()
+            changed = True
+
+        settings_patch = data.get("settings")
+        if isinstance(settings_patch, dict):
+            merge_settings(settings_patch)
+            changed = True
+
+        if not changed:
+            self._error(400, "nothing to update (send root_dir and/or settings)")
+            return
+        save_config()
+        config = get_config()
+        self._send(200, {"ok": True, "root_dir": config["root_dir"],
+                         "settings": config["settings"]})
+
+    def _api_browse(self, rel, preview=True):
+        full, rel_clean = safe_resolve(rel)
+        if full is None or not os.path.isdir(full):
+            self._error(404, "directory not found (or outside root)")
+            return
+        root = root_real()
+        entries = []
+        try:
+            with os.scandir(full) as scandir_iter:
+                for entry in scandir_iter:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            kind = "dir"
+                        elif entry.is_file(follow_symlinks=False):
+                            kind = kind_of(entry.name)
+                        else:
+                            continue
+                        if kind == "other":
+                            # Non-media files are deliberately not listed
+                            # (the lightbox only ever sees entries that were
+                            # listed, so they're simply out of scope).
+                            continue
+                        file_stats = entry.stat(follow_symlinks=False)
+                        rel_path = os.path.relpath(entry.path, root).replace(os.sep, "/")
+                        browse_entry = {
+                            "name": entry.name,
+                            "rel": rel_path,
+                            "kind": kind,
+                            "size": 0 if kind == "dir" else file_stats.st_size,
+                            "mtime": int(file_stats.st_mtime),
+                            "ctime": int(file_stats.st_mtime) if kind == "dir"
+                            else creation_time(entry.path, file_stats),
+                        }
+                        if kind == "dir" and preview:
+                            browse_entry["preview"] = _folder_preview(entry.path, root)
+                        entries.append(browse_entry)
+                    except OSError:
+                        continue
+        except PermissionError:
+            self._error(403, "permission denied")
+            return
+        entries.sort(key=lambda entry: (entry["kind"] != "dir", entry["name"].lower()))
+        parent = None
+        if rel_clean:
+            parent = os.path.dirname(rel_clean) or ""
+        self._send(200, {"path": rel_clean, "parent": parent,
+                         "entries": entries})
+
+    def _api_preview(self, rel):
+        """One composite JPEG for a folder tile (up to 4 newest frames).
+
+        Served from the composite cache when it is ready; otherwise the
+        folder is (re)started into the background warm-up and the client
+        gets a 503 it should poll its way through via /api/preview-status.
+        Without ffmpeg we cannot composite: a folder with at least one image
+        falls back to passing the first image original through (same as the
+        old per-image /thumb behaviour); a video-only folder gets a 404 — a
+        terminal state the client recognises (no more 503-forever loop).
+        """
+        full, _ = safe_resolve(rel)
+        if full is None or not os.path.isdir(full):
+            self._error(404, "folder not found (or outside root)")
+            return
+        root = root_real()
+        items = _folder_preview(full, root)
+        if not items:
+            self._error(404, "no previewable media in folder")
+            return
+        preview_width = int(get_config()["preview_width"])
+        comp_path = None   # composite_path() is deterministic — cheap check
+        try:
+            candidate = composite_path(full, items, preview_width)
+            if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+                comp_path = candidate
+        except Exception:
+            comp_path = None
+        if comp_path:
+            try:
+                with open(comp_path, "rb") as comp_file:
+                    body = comp_file.read()
+            except OSError:
+                self._error(404, "preview read failed")
+                return
+            self._send(200, body, "image/jpeg",
+                       extra_headers={"Cache-Control": "public, max-age=31536000"})
+            return
+        if not FFMPEG:
+            for item in items:  # no compositor: pass the first image through
+                if item.get("kind") != "image":
+                    continue
+                file_path = os.path.join(root, item["rel"].replace("/", os.sep))
+                try:
+                    file_stats = os.stat(file_path)
+                except OSError:
+                    continue
+                ext = os.path.splitext(file_path)[1].lower()
+                content_type = MIME_BY_EXT.get(ext) or "image/jpeg"
+                self._serve_file(file_path, file_stats, content_type)
+                return
+            # A video-only folder can never produce a preview without
+            # ffmpeg. Answer 404 (terminal, client stops retrying) instead
+            # of 503 ("still generating" — which would loop forever).
+            self._error(404, "preview unavailable (no ffmpeg, no image "
+                             "in folder)")
+            return
+        self._error(503, "preview is still being generated; retry shortly")
+
+    def _api_preview_status(self, rel):
+        """Generation status of the direct sub-folders' previews.
+
+        Per sub-folder: "ready" (composite cached), "warming" (background
+        build in flight), "failed" (attempted, not possible here) or
+        "none" (no previewable media).  The client polls this while any
+        folder is "warming" and shows a 'previews generating' note.
+        """
+        full, _ = safe_resolve(rel)
+        if full is None or not os.path.isdir(full):
+            self._send(200, {"folders": {}, "warming": 0})
+            return
+        root = root_real()
+        preview_width = int(get_config()["preview_width"])
+        folders = {}
+        warming = 0
+        try:
+            with os.scandir(full) as scandir_iter:
+                for entry in scandir_iter:
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    items = _current_items(entry.path, root, 4)
+                    if not items:
+                        folders[entry.name] = "none"
+                        continue
+                    with _preview_lock:
+                        is_warming = entry.path in _warming
+                    if composite_exists(entry.path, items, preview_width):
+                        folders[entry.name] = "ready"
+                    elif is_warming:
+                        folders[entry.name] = "warming"
+                        warming += 1
+                    else:
+                        folders[entry.name] = "failed"
+        except OSError:
+            self._send(200, {"folders": {}, "warming": 0})
+            return
+        self._send(200, {"folders": folders, "warming": warming})
+
+    def _api_thumb(self, rel, query):
+        full, _ = safe_resolve(rel)
+        if full is None or not os.path.isfile(full):
+            self._error(404, "file not found (or outside root)")
+            return
+        kind = kind_of(full)
+        if kind not in ("image", "video"):
+            self._error(415, "not a media file")
+            return
+        try:
+            file_stats = os.stat(full)
+        except OSError:
+            self._error(404, "file not found")
+            return
+        config = get_config()
+        width = int(config["thumb_width"])
+        # Optional client-requested width (folder preview tiles use it, so
+        # they get a small cached JPEG instead of a full-size image).  When a
+        # width is requested, even *small* originals are downscaled instead of
+        # passed through — for a tile the pixel size, not the file size, is
+        # what matters.
+        width_param = (query.get("w") or [""])[0].strip()
+        force_small = False
+        if width_param:
+            try:
+                width = max(64, min(1280, int(width_param)))
+                force_small = True
+            except ValueError:
+                pass
+        if (kind == "image" and (not config["image_downscale"]
+                                 or file_stats.st_size < 1_500_000)
+                and not (force_small and config["image_downscale"])):
+            self._serve_file(full, file_stats, _image_ctype(full))
+            return
+        thumb_path = generate_thumb(full, file_stats.st_size,
+                                    int(file_stats.st_mtime), width, kind)
+        if thumb_path is None:
+            if kind == "image":
+                self._serve_file(full, file_stats, _image_ctype(full))
+            else:
+                self._error(404, "thumbnail unavailable")
+            return
+        try:
+            with open(thumb_path, "rb") as thumb_file:
+                body = thumb_file.read()
+        except OSError:
+            self._error(404, "thumbnail read failed")
+            return
+        self._send(200, body, "image/jpeg",
+                   extra_headers={"Cache-Control": "public, max-age=31536000"})
+
+    def _api_file(self, rel):
+        full, _ = safe_resolve(rel)
+        if full is None or not os.path.isfile(full):
+            self._error(404, "file not found (or outside root)")
+            return
+        try:
+            file_stats = os.stat(full)
+        except OSError:
+            self._error(404, "file not found")
+            return
+        content_type = MIME_BY_EXT.get(os.path.splitext(full)[1].lower())
+        if content_type is None:
+            content_type, _ = mimetypes.guess_type(full)
+            content_type = content_type or "application/octet-stream"
+        self._serve_file(full, file_stats, content_type)
+
+    def _serve_file(self, full, file_stats, content_type):
+        """Stream a file with single-Range support (needed for video seek)."""
+        size = file_stats.st_size
+        range_header = self.headers.get("Range")
+        start, end = 0, size - 1
+        partial = False
+        if range_header:
+            range_match = re.match(r"^\s*bytes=(\d*)-(\d*)\s*$", range_header)
+            if range_match:
+                start_text, end_text = range_match.group(1), range_match.group(2)
+                if start_text == "" and end_text != "":   # suffix: last N bytes
+                    start = max(0, size - int(end_text))
+                    end = size - 1
+                elif start_text != "" and end_text == "":
+                    start = int(start_text)
+                    end = size - 1
+                else:
+                    start, end = int(start_text), min(int(end_text), size - 1)
+                if start > end or start >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                partial = True
+
+        code = 206 if partial else 200
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if partial:
+            self.send_header("Content-Range",
+                             f"bytes {start}-{end}/{size}")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+        chunk_size = 1 << 16
+        with open(full, "rb") as file_to_serve:
+            file_to_serve.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk_data = file_to_serve.read(min(chunk_size, remaining))
+                if not chunk_data:
+                    break
+                self.wfile.write(chunk_data)
+                remaining -= len(chunk_data)
+
+
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """Don't dump tracebacks for ordinary client-side connection aborts
+    (browsers routinely kill streams mid-video-preview or on navigate)."""
+
+    def handle_error(self, request, client_address):
+        exc = sys.exception()
+        if isinstance(exc, (BrokenPipeError, ConnectionAbortedError,
+                            ConnectionResetError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)

@@ -1,0 +1,192 @@
+"""Composite folder-preview images: one small JPEG per folder tile.
+
+Instead of the client loading up to four separate thumbnail images per
+folder tile, the server composes the folder's up-to-four newest media
+frames into a *single* 16:10 image (2×2 grid; 1×1 / 1×2 / 2+1 layouts for
+fewer items) with ffmpeg, and caches it under ``cache/fpcomp/``.  Each
+folder tile then costs exactly one tiny request instead of four.
+
+The composite is a deterministic function of (folder, item list, width),
+so the cache path is derived from a hash of those and needs no separate
+metadata file. The final file is written atomically (build to ``.part``,
+then ``os.replace``): ``/preview`` and ``composite_exists()`` read it
+concurrently and must never see a half-written JPEG (a client would cache
+a corrupt image for a year).
+
+Everything degrades gracefully without ffmpeg: the composite is simply
+never produced and the server falls back to passing a full-size original
+through for the tile (same as the pre-composite behaviour).
+"""
+
+import hashlib
+import os
+import threading
+
+from .config import CACHE_DIR, MAX_THUMB_BYTES
+from .thumbnails import FFMPEG, _run, generate_thumb
+
+COMP_DIR = os.path.join(CACHE_DIR, "fpcomp")
+
+# per-output-file locks so two threads don't build the same composite twice
+_locks = {}
+_locks_guard = threading.Lock()
+
+# The composite cache directory only needs creating once per process.  It is
+# touched from the request path (composite_exists() is called once per
+# sub-folder tile, and again every preview-status poll), so it must stay a
+# cheap no-op after first use instead of an os.makedirs() syscall per call.
+_comp_dir_ready = False
+_comp_dir_lock = threading.Lock()
+
+
+def _ensure_comp_dir():
+    global _comp_dir_ready
+    if _comp_dir_ready:
+        return
+    with _comp_dir_lock:
+        if _comp_dir_ready:
+            return
+        os.makedirs(COMP_DIR, exist_ok=True)
+        _comp_dir_ready = True
+
+
+def _lock_for(path):
+    """Per-output-path lock (created on first use)."""
+    with _locks_guard:
+        lock = _locks.get(path)
+        if lock is None:
+            lock = threading.Lock()
+            _locks[path] = lock
+        return lock
+
+
+def composite_path(folder, items, width):
+    """Deterministic cache path for the composite of `items` at `width`."""
+    _ensure_comp_dir()
+    key = "%s|%d|%s" % (
+        folder,
+        int(width),
+        "|".join("%s:%d" % (item.get("rel"), item.get("mtime")) for item in items),
+    )
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
+    return os.path.join(COMP_DIR, digest + ".jpg")
+
+
+def _layout_sizes(count, cell_width, cell_height):
+    """Per-input (w, h) scales so the finished canvas is always 2W x 2H.
+
+    cell_width/cell_height is the cell size of a 2x2 layout; layouts for
+    fewer items simply let some cells span the full width/height so the
+    canvas never ends up with empty corners."""
+    if count == 1:
+        return [(2 * cell_width, 2 * cell_height)]
+    if count == 2:
+        return [(cell_width, 2 * cell_height)] * 2
+    if count == 3:
+        return [(cell_width, cell_height), (cell_width, cell_height),
+                (2 * cell_width, cell_height)]
+    return [(cell_width, cell_height)] * 4
+
+
+def generate_composite(folder, items, root, width):
+    """Compose up to four items into a single 16:10 JPEG tile.
+
+    Each item first gets a small cached thumbnail (video poster frames use
+    the existing mid-video seek logic), then one ffmpeg filter pass resizes
+    and stacks them.  Returns the composite cache path, or None when it
+    could not be produced (no ffmpeg, no decodable items, ...).
+    """
+    if not FFMPEG:
+        return None
+    items = list(items or [])[:4]
+    if not items:
+        return None
+    width = max(64, int(width))
+    cell_width = max(16, (width // 2) & ~1)   # 2x2 -> composite = width
+    cell_height = max(16, int(cell_width * 5 / 8) & ~1)   # 16:10 overall
+    out_path = composite_path(folder, items, width)
+    if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+        return out_path
+    with _lock_for(out_path):
+        if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+            return out_path
+        # Build into a temp path, then atomically rename into place.  The
+        # file is only ever visible to readers in its complete form.
+        part_path = out_path + ".part"
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+
+        # 1) small per-item frames (cached; idempotent; per-file locked)
+        thumb_paths = []
+        for item in items:
+            try:
+                item_path = os.path.join(root, item["rel"].replace("/", os.sep))
+                item_stats = os.stat(item_path)
+            except (KeyError, TypeError, OSError):
+                continue
+            thumb = generate_thumb(
+                item_path, item_stats.st_size, int(item.get("mtime") or 0),
+                cell_width, item.get("kind") or "image")
+            if thumb:
+                thumb_paths.append(thumb)
+        if not thumb_paths:
+            return None
+        thumb_paths = thumb_paths[:4]
+
+        # 2) one filter pass: cover-scale each frame, stack into 2W x 2H
+        count = len(thumb_paths)
+        sizes = _layout_sizes(count, cell_width, cell_height)
+        inputs = []
+        parts = []
+        for index, (thumb_path, (tile_width, tile_height)) in enumerate(
+                zip(thumb_paths, sizes)):
+            inputs += ["-i", thumb_path]
+            parts.append(
+                "[%d:v]scale=%d:%d:force_original_aspect_ratio=increase,"
+                "crop=%d:%d,setsar=1[a%d]" % (index, tile_width, tile_height,
+                                              tile_width, tile_height, index))
+        if count == 1:
+            filt = parts[0]
+        elif count == 2:
+            filt = ";".join(parts) + ";[a0][a1]hstack"
+        else:
+            stack_layout = {3: "0_0|w0_0|0_h0",
+                            4: "0_0|w0_0|0_h0|w0_h0"}[count]
+            filt = ";".join(parts) + ";" + "[" + "][".join(
+                "a%d" % index for index in range(count)) + "]" \
+                + "xstack=inputs=%d:layout=%s" % (count, stack_layout)
+        # count==1 keeps its output labelled ([a0]); ffmpeg refuses an
+        # unconnected labelled pad, so it must be mapped explicitly.
+        # hstack/xstack produce unlabeled pads that auto-map.
+        extra_args = ["-map", "[a0]"] if count == 1 else []
+        cmd = [FFMPEG, "-y"] + inputs + [
+            "-filter_complex", filt] + extra_args + [
+            "-frames:v", "1", "-q:v", "7",
+            # explicit output format: the ".part" suffix hides the ".jpg"
+            # extension, and ffmpeg can't guess the muxer from ".part"
+            # alone (it aborts with "Unable to choose an output format").
+            "-f", "image2", part_path]
+        try:
+            _run(cmd, timeout=30)
+        except Exception:
+            pass
+        if os.path.isfile(part_path) and 0 < os.path.getsize(part_path) < MAX_THUMB_BYTES:
+            os.replace(part_path, out_path)   # atomic: readers see either nothing or all
+            return out_path
+        try:
+            os.remove(part_path)
+        except OSError:
+            pass
+        return None
+
+
+def composite_exists(folder, items, width):
+    """Cheap check: is this folder's composite already cached?"""
+    try:
+        path = composite_path(folder, items, int(width))
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except Exception:
+        return False

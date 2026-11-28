@@ -1,0 +1,304 @@
+/* ===========================================================================
+ * cards.js — grid rendering.
+ *
+ * Turns the current entries (visible() from core.js) into <figure> cards
+ * inside #grid, and handles the empty state.
+ *
+ * Cards are display-only: what a click does (navigate into a folder, or
+ * open the lightbox) is registered once by app.js via setCardAction().
+ * That indirection exists because the modules implementing those actions
+ * (browse.js, lightbox.js) import renderGrid() from this file — importing
+ * them directly would create a circular dependency.
+ *
+ * Re-rendering is cheap by design (a profiling finding): the old code
+ * did grid.innerHTML = "" and rebuilt EVERY card on every call — each
+ * filter keystroke, each sort click, and, worst of all, every Gallery
+ * page append (appendEntries → renderGrid), so scrolling a large gallery
+ * was O(n²) DOM work that blocked the main thread (profiler: long
+ * "renderGrid" frames, event processing delays). Now the grid is
+ * reconciled against the cardMap registry below: existing cards are
+ * moved into place (the browser reuses their layout; <img> elements are
+ * NOT re-created, so no re-decode/re-fetch), missing ones are built, and
+ * ones whose rel left state.entries are dropped. appendEntries() only
+ * appends the new cards.
+ *
+ * Card contents per kind:
+ *   dir     folder icon + the composite preview image (/preview) that
+ *           fades in once it loads; while the server is still generating
+ *           it, a ⏳ badge pulses (animate-fpvpulse on the badge)
+ *   image   lazy thumbnail (falls back to the original file if the
+ *           thumbnail 404s)
+ *   video   placeholder ▶ + optional poster frame (404s silently when the
+ *           server has no ffmpeg) + live hover preview (media.js)
+ *   other   plain file icon (these only ever appear in the lightbox)
+ * ========================================================================== */
+
+import { qs, state, fileUrl, thumbUrl, previewUrl,
+         fmtSize, fmtDate, visible, updateStatus } from "./core.js";
+import { startHoverVideo, stopHoverVideo, stopAllVideos } from "./media.js";
+
+/* Grid + empty-state elements (used by this module only). */
+const grid = qs("#grid"), empty = qs("#empty");
+
+/* ---------------- card click action ----------------
+ * Registered by app.js as (list, entry) => void:
+ *   entry is a folder → navigate into it
+ *   entry is media    → open it in the lightbox (list = the grid's current
+ *                       visible entries, so ←/→ there matches the grid)
+ */
+let cardAction = null;
+export function setCardAction(fn){ cardAction = fn; }
+
+/* ---------------- card registry (reconciliation) ----------------
+ * rel → the <figure> built for that entry. It is the anchor that makes
+ * renderGrid() a move/reuse pass instead of a full rebuild:
+ *   - a card stays in the map (off-DOM) while its entry is still in
+ *     state.entries, so unfiltering re-inserts the SAME node instead of
+ *     rebuilding it (thumbnails already decoded, listeners already bound);
+ *   - it is dropped (node + entry) once its rel leaves state.entries —
+ *     a different folder was loaded, or the grid was reset;
+ *   - appendEntries() only adds cards for the new rels.
+ */
+const cardMap = new Map();
+
+/* Drop one card: out of the DOM (if there) and out of the registry. */
+function dropCard(rel){
+  const cardEl = cardMap.get(rel);
+  if(!cardEl) return;
+  cardEl.remove();
+  cardMap.delete(rel);
+}
+
+/* The card for entry `entry` — the existing one if present, else a fresh one. */
+function cardFor(entry){
+  let card = cardMap.get(entry.rel);
+  if(!card){ card = makeCard(entry); cardMap.set(entry.rel, card); }
+  return card;
+}
+
+/* ---------------- card building ---------------- */
+
+/* Build one <figure> card for entry `entry` (contents per kind are described
+ * in the module header). The click is delegated to the registered action,
+ * so this module never needs to know who implements navigation. */
+export function makeCard(entry){
+  const card = document.createElement("figure");
+  card.className =
+    "group block cursor-pointer overflow-hidden rounded-xl border border-line bg-panel"
+    + " transition-all duration-150 hover:-translate-y-0.5 hover:border-[#3a4553]";
+  const meta = entry.kind === "dir" ? "folder"
+    : fmtSize(entry.size) + "  •  created " + fmtDate(entry.ctime || entry.mtime);
+  card.title = entry.name + "  —  " + meta;
+
+  const thumb = document.createElement("div");
+  thumb.className =
+    "relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden"
+    + " bg-gradient-to-br from-[#1c2430] to-[#0b0e12]";
+
+  if(entry.kind === "dir"){
+    // folder icon shows first; the composite preview fades in over it as
+    // soon as it has loaded. While the server is still generating it, the
+    // badge pulses (animate-fpvpulse) and the status bar carries a
+    // "previews generating" note, so a fresh start never looks frozen
+    const folderIconEl = document.createElement("div");
+    folderIconEl.className = "text-[42px] opacity-80"; folderIconEl.textContent = "🗀";
+    thumb.appendChild(folderIconEl);
+    if(entry.preview && entry.preview.length){
+      const previewWrapEl = document.createElement("div");
+      previewWrapEl.className = "absolute inset-0 opacity-0 transition-opacity duration-300";
+      previewWrapEl.setAttribute("data-fpv", "");   // hook for the preview-poll retry
+      const badge = document.createElement("div");
+      badge.className = "pointer-events-none absolute bottom-2 right-2 z-[2]"
+        + " flex h-[26px] w-[26px] items-center justify-center rounded-full"
+        + " bg-black/55 text-[13px] opacity-0";
+      badge.setAttribute("data-fpvbadge", "");   // hook for the poll retry
+      badge.textContent = "📁";
+      const previewImgEl = new Image();
+      previewImgEl.loading = "lazy"; previewImgEl.decoding = "async"; previewImgEl.alt = "";
+      previewImgEl.src = previewUrl(entry.rel);
+      previewImgEl.onload = () => {
+        previewWrapEl.classList.add("opacity-100");   // fade the composite in
+        badge.classList.remove("opacity-0", "animate-fpvpulse");
+      };
+      previewImgEl.onerror = () => {            // still generating (503):
+        if(previewWrapEl.dataset.fpfailed === "1") return;  // settled as failed — stay put
+        previewImgEl.className = "hidden";      // hide the broken <img>,
+        badge.textContent = "⏳";               // show a pulsing badge
+        badge.classList.remove("opacity-0");
+        badge.classList.add("animate-fpvpulse");
+      };
+      previewWrapEl.appendChild(previewImgEl);
+      thumb.appendChild(previewWrapEl);
+      thumb.appendChild(badge);          // sibling of previewWrapEl, so the badge
+      // is not caught by previewWrapEl's fade-in opacity
+    }
+  } else if(entry.kind === "image"){
+    const img = new Image();
+    img.className = "block h-full w-full object-contain";
+    img.loading = "lazy"; img.decoding = "async"; img.alt = entry.name;
+    img.src = thumbUrl(entry.rel);
+    img.onerror = () => { img.onerror = null; img.src = fileUrl(e.rel); };
+    thumb.appendChild(img);
+  } else if(entry.kind === "video"){
+    // placeholder (always visible when no poster is available)
+    const placeholderEl = document.createElement("div");
+    placeholderEl.className = "pointer-events-none text-[44px] opacity-[.45]"; placeholderEl.textContent = "▶";
+    thumb.appendChild(placeholderEl);
+    // poster frame (404s silently when the server has no ffmpeg)
+    const img = new Image();
+    img.className = "block h-full w-full object-contain";
+    img.loading = "lazy"; img.alt = "";
+    img.src = thumbUrl(entry.rel);
+    img.onerror = () => img.remove();
+    thumb.appendChild(img);
+    const badge = document.createElement("div");
+    badge.className = "pointer-events-none absolute bottom-2 right-2"
+      + " flex h-7 w-7 items-center justify-center rounded-full bg-black/55"
+      + " text-xs text-white";
+    badge.textContent = "▶";
+    thumb.appendChild(badge);
+    // live preview on hover (media.js stops it on mouseout)
+    thumb.addEventListener("mouseenter", () => startHoverVideo(thumb, entry));
+    thumb.addEventListener("mouseleave", () => stopHoverVideo(thumb));
+  } else {
+    thumb.innerHTML = '<div class="text-[42px] opacity-80">📄</div>';
+  }
+
+  const captionEl = document.createElement("figcaption");
+  captionEl.className = "truncate px-2.5 py-[7px] text-[12.5px] text-dim group-hover:text-mist";
+  captionEl.textContent = entry.name;
+  card.appendChild(thumb); card.appendChild(captionEl);
+  card.addEventListener("click", () => {
+    if(cardAction) cardAction(visible(), entry);
+  });
+  return card;
+}
+
+/* ---------------- grid rendering ---------------- */
+
+/* Clear the grid and refresh the status line. browse.js calls this at the
+ * start of a gallery load so the previous page doesn't sit there while
+ * the fetch is in flight. */
+export function resetGrid(){
+  stopAllVideos();              // the grid (and its hover previews) is going
+  grid.innerHTML = "";
+  cardMap.clear();
+  updateStatus();
+}
+
+/* Lay out #grid to match the current entries (visible()): existing cards
+ * are moved into place, missing ones are built, cards whose rel left
+ * state.entries are dropped. Swaps in the empty state when there is
+ * nothing to show, and refreshes the status line. */
+export function renderGrid(){
+  stopAllVideos();              // drop any hover previews from the old grid
+  const list = visible();
+  if(!list.length){
+    grid.innerHTML = "";        // cardMap keeps (off-DOM) cards for unfiltering
+    empty.hidden = false;
+    qs("#emptytext").textContent = state.filter
+      ? "No items match “" + state.filter + "”."
+      : (state.mode === "gallery"
+          ? "No media files found under the root."
+          : "This folder is empty.");
+    updateStatus();
+    return;
+  }
+  empty.hidden = true;
+  const visibleRels = new Set(list.map(entry => entry.rel));
+  const entryRels = new Set(state.entries.map(entry => entry.rel));
+  for(const rel of [...cardMap.keys()]){
+    if(!visibleRels.has(rel)){
+      if(entryRels.has(rel)) cardMap.get(rel).remove();  // filtered out — keep for unfiltering
+      else dropCard(rel);                                 // rel left the entry list
+    }
+  }
+  const frag = document.createDocumentFragment();
+  for(const entry of list) frag.appendChild(cardFor(entry));
+  grid.appendChild(frag);
+  updateStatus();
+}
+
+/* Append cards for new entries (gallery pagination) — dedupe by path.
+ * Only the NEW cards are added; the existing grid (and its already-loaded
+ * thumbnails) is left intact. (The old full re-render here rebuilt every
+ * card on every page, making a gallery scroll O(n²) DOM work.) */
+export function appendEntries(newOnes){
+  const existing = new Set(state.entries.map(entry => entry.rel));
+  const fresh = newOnes.filter(entry => !existing.has(entry.rel));
+  if(!fresh.length) return;
+  state.entries = state.entries.concat(fresh);
+  const filterLower = state.filter.toLowerCase();
+  const frag = document.createDocumentFragment();
+  let added = 0;
+  for(const entry of fresh){
+    if(filterLower && !entry.name.toLowerCase().includes(filterLower)) continue;  // matches visible()
+    frag.appendChild(cardFor(e));
+    added++;
+  }
+  if(added){ empty.hidden = true; grid.appendChild(frag); }
+  updateStatus();
+}
+
+/* Re-request the folder previews that errored while the server was still
+ * generating them (the pulsing ⏳ badge state): with cards (and their
+ * <img> elements) now reused, an errored image won't reload by itself, so the
+ * src assignment below retries it — by the time this runs the composites
+ * are cached, so the retry loads instantly. Ready or in-flight previews
+ * are left alone. */
+export function reprimedPreviews(){
+  for(const [rel, card] of cardMap){
+    const previewWrapEl = card.querySelector("[data-fpv]");
+    if(!previewWrapEl || previewWrapEl.dataset.fpfailed === "1") continue;
+    const badge = card.querySelector("[data-fpvbadge]");
+    if(!badge || !badge.classList.contains("animate-fpvpulse")) continue;
+    const previewImgEl = previewWrapEl.querySelector("img");
+    if(!previewImgEl) continue;
+    badge.classList.remove("animate-fpvpulse");
+    previewImgEl.src = previewUrl(rel);   // re-assign src → refetch (cache hit)
+  }
+}
+
+/* Re-request ONLY the pending previews whose own composite is now ready.
+ * `folders` is the per-sub-folder status map from /api/preview-status
+ * ({name: "ready"|"warming"|"failed"|"none"}). Unlike reprimedPreviews()
+ * above (which retries every pending tile and is used as a one-time
+ * catch-up), this is called on every poll tick so a folder preview fades
+ * in as soon as *its own* composite finishes — the page never waits for
+ * every folder on it to be done before showing a single preview.
+ * Tiles whose folder is still "warming" keep their pulsing ⏳ badge; they
+ * are retried on a later tick once the server reports them "ready", so no
+ * extra 503 is fired for a not-yet-built composite. Tiles whose folder is
+ * "failed" (e.g. a video-only folder with no ffmpeg) are settled: the
+ * badge stops pulsing and is hidden, and the tile keeps its folder icon
+ * instead of pulsing ⏳ forever. The settled state is flagged on the
+ * preview wrap element (data-fpfailed) so a late img error can't re-pulse the tile
+ * after the server already reported the folder failed. */
+export function reprimeReady(folders){
+  if(!folders) return;
+  for(const [rel, card] of cardMap){
+    const previewWrapEl = card.querySelector("[data-fpv]");
+    if(!previewWrapEl) continue;
+    const badge = card.querySelector("[data-fpvbadge]");
+    if(!badge) continue;
+    const folderName = rel.split("/").pop();      // folders{} is keyed by base name
+    if(folders[folderName] === "failed" || folders[folderName] === "none"){
+      // terminal state — settle the tile (even if the ⏳ badge hasn't
+      // started pulsing yet, i.e. the 404 is still in flight):
+      previewWrapEl.dataset.fpfailed = "1";  // block onerror from re-pulsing
+      badge.classList.remove("animate-fpvpulse");
+      badge.classList.add("opacity-0");
+      badge.textContent = "📁";              // back to the plain folder glyph
+      const im = pv.querySelector("img");
+      if(im) im.classList.add("hidden");
+      continue;
+    }
+    if(previewWrapEl.dataset.fpfailed === "1") continue;
+    if(!badge.classList.contains("animate-fpvpulse")) continue;
+    if(folders[folderName] !== "ready") continue;
+    const previewImgEl = previewWrapEl.querySelector("img");
+    if(!previewImgEl) continue;
+    badge.classList.remove("animate-fpvpulse");
+    previewImgEl.src = previewUrl(rel);   // re-assign src → refetch (now a cache hit)
+  }
+}

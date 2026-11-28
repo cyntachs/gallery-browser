@@ -1,0 +1,199 @@
+"""Constants, configuration handling, and root/path safety helpers.
+
+Everything that knows *where* the program lives and *what* it's locked to
+lives here, so the other modules stay focused on their single job.
+"""
+
+import json
+import os
+import sys
+import threading
+
+VERSION = "1.3.0"
+
+# src/ sits inside the program folder; BASE_DIR is that folder, so that
+# config.json and cache/ are always created next to the launcher script.
+SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.dirname(SRC_DIR)
+
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+CACHE_DIR = os.path.join(BASE_DIR, "cache")
+THUMB_DIR = os.path.join(CACHE_DIR, "thumbs")
+SCAN_CACHE_PATH = os.path.join(CACHE_DIR, "scan.json")
+WEBUI_DIR = os.path.join(SRC_DIR, "webui")
+
+IMAGE_EXTS = {
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+    ".avif", ".heic", ".heif", ".svg", ".ico",
+}
+VIDEO_EXTS = {
+    ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".avi", ".wmv", ".flv",
+    ".mpg", ".mpeg", ".ogv", ".ts", ".m2ts", ".3gp",
+}
+
+# explicit types so playback works even where mimetypes has no mapping
+MIME_BY_EXT = {
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime",
+    ".webm": "video/webm", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
+    ".wmv": "video/x-ms-wmv", ".flv": "video/x-flv", ".mpg": "video/mpeg",
+    ".mpeg": "video/mpeg", ".ogv": "video/ogg", ".m2ts": "video/mp2t",
+    ".ts": "video/mp2t", ".3gp": "video/3gpp",
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+    ".tif": "image/tiff", ".tiff": "image/tiff", ".avif": "image/avif",
+    ".heic": "image/heic", ".heif": "image/heif", ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+}
+
+MAX_SCAN_ENTRIES = 100000
+MAX_THUMB_BYTES = 8 * 1024 * 1024
+
+# --------------------------------------------------------------------------
+# per-user UI settings (persisted in config.json under "settings")
+# --------------------------------------------------------------------------
+SETTINGS_DEFAULTS = {
+    # keep the scroll position when navigating between folders
+    # (False = always start a new folder at the top, browser-like)
+    "preserve_scroll": False,
+    # header shows the full directory path (True) or just the folder name
+    "full_path_header": True,
+    # show a small grid of the folder's most recent media on folder tiles
+    # (False = plain folder icon; use on weaker hardware)
+    "folder_preview": True,
+}
+
+DEFAULTS = {
+    "root_dir": "",            # empty → directory the server was started in
+    "host": "127.0.0.1",       # use 0.0.0.0 to allow LAN access
+    "port": 8377,
+    "thumb_width": 640,        # width of generated thumbnails / posters
+    "preview_width": 480,      # width of the composite folder-preview image
+                               # (browse tiles; 2x2 grid, 16:10)
+    "scan_ttl": 60,            # seconds the gallery scan cache is reused
+    "image_downscale": True,   # use ffmpeg (if present) to shrink big images
+    "settings": dict(SETTINGS_DEFAULTS),
+}
+
+_cfg_lock = threading.Lock()
+_config = dict(DEFAULTS)
+_config["settings"] = dict(SETTINGS_DEFAULTS)
+
+
+# --------------------------------------------------------------------------
+# config load / save
+# --------------------------------------------------------------------------
+
+def load_config():
+    global _config
+    with _cfg_lock:
+        data = {}
+        if os.path.isfile(CONFIG_PATH):
+            try:
+                with open(CONFIG_PATH, "r", encoding="utf-8") as config_file:
+                    data = json.load(config_file)
+            except Exception:
+                data = {}
+        config = dict(DEFAULTS)
+        config["settings"] = dict(SETTINGS_DEFAULTS)
+        for key in DEFAULTS:
+            if key == "settings":
+                continue      # merged separately below (type-checked)
+            if key in data and data[key] not in (None, ""):
+                config[key] = data[key]
+        if not config["root_dir"]:
+            config["root_dir"] = os.getcwd()
+        # merge saved settings over the defaults (bools only)
+        saved_settings = data.get("settings")
+        if isinstance(saved_settings, dict):
+            for key in SETTINGS_DEFAULTS:
+                if key in saved_settings:
+                    config["settings"][key] = bool(saved_settings[key])
+        _config = config
+        return config
+
+
+def save_config():
+    with _cfg_lock:
+        config = dict(_config)
+        config["settings"] = dict(_config["settings"])
+    try:
+        os.makedirs(BASE_DIR, exist_ok=True)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as config_file:
+            json.dump(config, config_file, indent=2)
+    except Exception as e:  # never fatal
+        print("warning: could not save config.json:", e, file=sys.stderr)
+
+
+def get_config():
+    """Return a snapshot copy of the live config.
+
+    The caller can read any field without holding the lock; later changes
+    to the live config are not visible in the returned copy."""
+    with _cfg_lock:
+        snapshot = dict(_config)
+        snapshot["settings"] = dict(_config["settings"])
+        return snapshot
+
+
+def merge_settings(patch):
+    """Merge a dict of user settings into the live config (known keys only)."""
+    if not isinstance(patch, dict):
+        return
+    with _cfg_lock:
+        current = dict(_config["settings"])
+        for key in SETTINGS_DEFAULTS:
+            if key in patch:
+                current[key] = bool(patch[key])
+        _config["settings"] = current
+
+
+def set_root(root_dir):
+    set_value("root_dir", root_dir)
+
+
+def set_value(key, value):
+    with _cfg_lock:
+        _config[key] = value
+
+
+def ensure_cache_dirs():
+    # THUMB_DIR lives inside CACHE_DIR, so creating it creates both.
+    os.makedirs(THUMB_DIR, exist_ok=True)
+
+
+# --------------------------------------------------------------------------
+# root / path safety
+# --------------------------------------------------------------------------
+
+def root_real():
+    return os.path.realpath(get_config()["root_dir"])
+
+
+def safe_resolve(rel):
+    """Map a (possibly relative) path to a real path inside the root.
+    Returns (full_path, rel_clean) or (None, None) when outside the root."""
+    root = root_real()
+    rel = (rel or "").replace("\\", "/")
+    if os.path.isabs(rel):
+        full = os.path.realpath(rel)
+    else:
+        full = os.path.realpath(os.path.join(root, rel))
+    if full != root:
+        # For a bare-"/" root, root + os.sep would be "//" and match
+        # nothing, so every path (i.e. everything) would be rejected.
+        if root != os.sep and not full.startswith(root + os.sep):
+            return None, None
+    try:
+        rel_clean = os.path.relpath(full, root).replace(os.sep, "/")
+    except ValueError:
+        return None, None
+    return full, (rel_clean if rel_clean != "." else "")
+
+
+def kind_of(name):
+    ext = os.path.splitext(name)[1].lower()
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in VIDEO_EXTS:
+        return "video"
+    return "other"
