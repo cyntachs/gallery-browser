@@ -58,6 +58,15 @@ export function startHoverVideo(thumb, entry){
   videoEl.muted = true; videoEl.loop = true; videoEl.playsInline = true;
   videoEl.setAttribute("playsinline","");  // some mobile browsers still want the attribute
   videoEl.src = fileUrl(entry.rel);
+  // Don't stream the first preview from byte 0 (perf C4): for long files
+  // the first preview frame can be slow, so once the metadata is known
+  // jump to ~1.5 s before playing (the server answers Range requests
+  // correctly — httpd.py _serve_file).
+  videoEl.addEventListener("loadedmetadata", () => {
+    try {
+      if(isFinite(videoEl.duration) && videoEl.duration > 2) videoEl.currentTime = 1.5;
+    } catch(err){}
+  }, {once: true});
   thumb.appendChild(videoEl);
   activeHoverVideos.push(videoEl);
   const playPromise = videoEl.play();

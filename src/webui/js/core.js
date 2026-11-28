@@ -149,6 +149,15 @@ export function cmpEntries(entryA, entryB, sortKey, direction){
   if(result === 0) result = entryA.name.localeCompare(entryB.name);
   return result * direction;
 }
+/* name_l (the lower-cased name) is computed once per entry OBJECT and
+ * cached on it (perf C3): the server deliberately keeps name_l off the
+ * wire, so each entry used to pay toLowerCase() again on every
+ * filter/sort pass. Entries arrive as fresh objects with every fetch,
+ * so the per-object cache can never go stale. */
+export function entryNameL(entry){
+  if(entry.name_l === undefined) entry.name_l = entry.name.toLowerCase();
+  return entry.name_l;
+}
 /* visible() is called on every grid re-render AND on every card click
  * (the lightbox's list), so the result is memoized: valid while the
  * entries array (identity), the filter and the sort key/direction/mode
@@ -163,7 +172,7 @@ export function visible(){
   if(memoEntries === state.entries && memoKey === key) return memoList;
   const filterLower = state.filter.toLowerCase();
   let list = state.entries;
-  if(filterLower) list = list.filter(entry => entry.name.toLowerCase().includes(filterLower));
+  if(filterLower) list = list.filter(entry => entryNameL(entry).includes(filterLower));
   if(state.mode === "gallery"){
     memoEntries = state.entries; memoKey = key; memoList = list;
     return list;               // already sorted server-side
@@ -175,6 +184,16 @@ export function visible(){
   });
   memoEntries = state.entries; memoKey = key; memoList = list;
   return list;
+}
+
+/* Drop the visible() memo (perf C2): appendEntries() pushes into
+ * state.entries IN PLACE instead of concat()-ing a new array per page, so
+ * the array identity the memo keys on no longer changes on pagination —
+ * callers that mutate the list in place must call this so the next
+ * visible() recomputes. (Normal full loads reassign state.entries and
+ * invalidate the memo by themselves.) */
+export function invalidateVisible(){
+  memoEntries = null; memoKey = "\u0000"; memoList = null;
 }
 
 /* ---------------- status bar ----------------

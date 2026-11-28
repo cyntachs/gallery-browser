@@ -22,7 +22,7 @@ import hashlib
 import os
 import threading
 
-from .config import CACHE_DIR, MAX_THUMB_BYTES
+from .config import CACHE_DIR, MAX_THUMB_BYTES, nonempty_file
 from .thumbnails import FFMPEG, _run, generate_thumb
 
 COMP_DIR = os.path.join(CACHE_DIR, "fpcomp")
@@ -105,10 +105,10 @@ def generate_composite(folder, items, root, width):
     cell_width = max(16, (width // 2) & ~1)   # 2x2 -> composite = width
     cell_height = max(16, int(cell_width * 5 / 8) & ~1)   # 16:10 overall
     out_path = composite_path(folder, items, width)
-    if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+    if nonempty_file(out_path):
         return out_path
     with _lock_for(out_path):
-        if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+        if nonempty_file(out_path):
             return out_path
         # Build into a temp path, then atomically rename into place.  The
         # file is only ever visible to readers in its complete form.
@@ -173,7 +173,11 @@ def generate_composite(folder, items, root, width):
             _run(cmd, timeout=30)
         except Exception:
             pass
-        if os.path.isfile(part_path) and 0 < os.path.getsize(part_path) < MAX_THUMB_BYTES:
+        try:
+            part_stats = os.stat(part_path)
+        except OSError:
+            part_stats = None
+        if part_stats is not None and 0 < part_stats.st_size < MAX_THUMB_BYTES:
             os.replace(part_path, out_path)   # atomic: readers see either nothing or all
             return out_path
         try:
@@ -184,9 +188,12 @@ def generate_composite(folder, items, root, width):
 
 
 def composite_exists(folder, items, width):
-    """Cheap check: is this folder's composite already cached?"""
+    """Cheap check: is this folder's composite already cached?
+
+    One os.stat() (perf M5): this runs per sub-folder tile on every
+    browse request and on every 2.5 s preview-status poll."""
     try:
         path = composite_path(folder, items, int(width))
-        return os.path.isfile(path) and os.path.getsize(path) > 0
+        return nonempty_file(path)
     except Exception:
         return False

@@ -14,11 +14,13 @@ from .config import (
     ensure_cache_dirs,
     get_config,
     load_config,
+    root_real,
     save_config,
     set_root,
     set_value,
 )
 from .httpd import Handler, QuietThreadingHTTPServer
+from .scan import prescan
 from .thumbnails import FFMPEG
 
 
@@ -43,6 +45,10 @@ def main():
         set_value("host", args.host)
     save_config()
     ensure_cache_dirs()
+    # First gallery scan in the background right away (perf M3): the root is
+    # known, so the first /api/gallery request usually finds a ready scan
+    # instead of paying for a full tree walk in its own request thread.
+    prescan(root_real())
 
     config = get_config()
     try:

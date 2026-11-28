@@ -16,6 +16,7 @@ Endpoints
   GET  /file              the full file, with HTTP Range support
 """
 
+import gzip
 import json
 import mimetypes
 import os
@@ -24,6 +25,7 @@ import re
 import sys
 import threading
 import time
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -36,6 +38,7 @@ from .config import (
     get_config,
     kind_of,
     merge_settings,
+    nonempty_file,
     root_real,
     safe_resolve,
     save_config,
@@ -59,7 +62,7 @@ from .thumbnails import FFMPEG, generate_thumb
 # blocks on generation.
 _PREVIEW_CACHE_PATH = os.path.join(CACHE_DIR, "folder_previews.json")
 _preview_lock = threading.Lock()
-_preview_cache = {}   # folder path -> {"mtime": int, "items": [...], "warmed": bool}
+_preview_cache = OrderedDict()   # folder path -> {"mtime": int, "items": [...], "warmed": bool}
 _warming = set()      # folders queued or in-flight in the warm-up pool
 
 
@@ -69,11 +72,12 @@ def _load_preview_cache():
         with open(_PREVIEW_CACHE_PATH, "r", encoding="utf-8") as cache_file:
             data = json.load(cache_file)
         if isinstance(data, dict):
-            _preview_cache = {folder: entry for folder, entry in data.items()
-                              if isinstance(entry, dict)
-                              and isinstance(entry.get("items"), list)}
+            _preview_cache = OrderedDict((folder, entry)
+                                         for folder, entry in data.items()
+                                         if isinstance(entry, dict)
+                                         and isinstance(entry.get("items"), list))
     except Exception:
-        _preview_cache = {}
+        _preview_cache = OrderedDict()
 
 
 def _save_preview_cache():
@@ -89,7 +93,8 @@ def _save_preview_cache():
         with _preview_lock:
             data = dict(_preview_cache)
         with open(_PREVIEW_CACHE_PATH, "w", encoding="utf-8") as cache_file:
-            json.dump(data, cache_file)
+            # compact separators (perf M6): ~9 % smaller file, ~10 % faster
+            json.dump(data, cache_file, separators=(",", ":"))
     except Exception:
         pass  # the cache is an optimization only
 
@@ -168,14 +173,16 @@ def _reset_preview_state():
 
     The cache is keyed by *absolute* folder paths, so old-root entries can't
     collide with the new root — but they'd just linger (memory + the on-disk
-    folder_previews.json + stale composites) until the 1024-entry cap kicks
-    in.  In-flight warm jobs are drained; any that already ran are harmless
+    folder_previews.json + stale composites) until the LRU cap evicts them.
+    In-flight warm jobs are drained; any that already ran are harmless
     (idempotent builders, keys that no longer match live requests).
     """
     global _preview_cache
     with _preview_lock:
-        _preview_cache = {}
+        _preview_cache = OrderedDict()
         _warming.clear()
+    with _browse_cache_lock:
+        _browse_cache.clear()
     while True:   # discard queued-but-unstarted warm jobs
         try:
             _warm_queue.get_nowait()
@@ -268,13 +275,16 @@ def _current_items(full, root, limit=4):
     with _preview_lock:
         cache_entry = _preview_cache.get(full)
         if cache_entry is not None and cache_entry.get("mtime") == folder_mtime:
+            _preview_cache.move_to_end(full)   # LRU touch (perf M2)
             items = list(cache_entry.get("items") or [])
         else:
             items = _compute_folder_preview(full, root, limit)
-            if len(_preview_cache) > 1024:      # keep the cache file bounded
-                _preview_cache.clear()
             _preview_cache[full] = {"mtime": folder_mtime, "items": items,
                                     "warmed": False}
+            while len(_preview_cache) > 1024:  # LRU-evict the single oldest
+                # (perf M2) — the old clear() re-computed *every* folder
+                # preview on the next browse after the cap was crossed
+                _preview_cache.popitem(last=False)
             _mark_preview_dirty()   # debounced — coalesced, not per-folder
     return items
 
@@ -312,6 +322,22 @@ def _folder_preview(full, root, limit=4):
 _load_preview_cache()
 
 
+# ---------------------------------------------------------------------------
+# /api/browse response cache (perf review M4)
+#
+# Every /api/browse request used to re-stat each entry and call
+# creation_time() (a ctypes statx per media file) — re-opening a folder
+# repeated the whole syscall burst. The response is now cached per
+# (folder, folder-mtime), exactly like _current_items() does for previews
+# (same invalidation semantics: any add/remove/rename inside the folder
+# bumps its mtime and invalidates the entry). Re-visits are O(1).
+# LRU-bounded at 1024 folders.
+# ---------------------------------------------------------------------------
+_BROWSE_CACHE_MAX = 1024
+_browse_cache = OrderedDict()       # folder path -> {"mtime": int, "by_preview": {bool: entries}}
+_browse_cache_lock = threading.Lock()
+
+
 _CONN_ERRORS = (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)
 
 
@@ -341,6 +367,11 @@ WEBUI_ASSETS = {
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "GalleryBrowser/" + VERSION
+    # Idle keep-alive connections used to pin a handler thread forever
+    # (one thread per connection). BaseHTTPRequestHandler applies this as
+    # the socket timeout, so dead/idle clients are reaped after 60 s of
+    # silence (perf L1). Only matters with many tabs/clients.
+    timeout = 60
 
     # -- helpers ------------------------------------------------------------
 
@@ -352,6 +383,19 @@ class Handler(BaseHTTPRequestHandler):
               extra_headers=None):
         if isinstance(body, (dict, list)):
             body = json.dumps(body).encode("utf-8")
+        # gzip for JSON/HTML when the client accepts it (perf L3): a
+        # 300-entry gallery page is ~40-60 KB of JSON, and the ~ms
+        # compression cost beats the transfer on LAN/remote use.
+        gzipped = False
+        if (len(body) >= 1024
+                and (content_type.startswith("application/json")
+                     or content_type.startswith("text/html"))
+                and "gzip" in (self.headers.get("Accept-Encoding") or "")):
+            try:
+                body = gzip.compress(body)
+                gzipped = True
+            except Exception:
+                pass
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -360,6 +404,9 @@ class Handler(BaseHTTPRequestHandler):
         # not reuse the socket, and HTTP/1.1 is keep-alive by default.
         if self.close_connection:
             self.send_header("Connection", "close")
+        if gzipped:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         # Only add the default when extra_headers doesn't already set
         # Cache-Control: two contradictory headers (e.g. no-store + public)
         # would combine per RFC 9110 and no-store would silently defeat the
@@ -522,7 +569,15 @@ class Handler(BaseHTTPRequestHandler):
     # -- endpoints ------------------------------------------------------------
 
     def _api_webui(self, url_path):
-        """Serve one of the fixed web UI assets from src/webui."""
+        """Serve one of the fixed web UI assets from src/webui.
+
+        Fixed assets used to go out with the default no-store and no ETag,
+        so every full page load re-downloaded and re-parsed ~115 KB of
+        CSS/JS (perf H5). Now they are cacheable for a day, and a matching
+        If-None-Match (manual refresh) is answered with a bodyless 304.
+        Asset content is fixed per install; worst case after an update the
+        user's browser serves one stale page until a hard reload.
+        """
         name, content_type = WEBUI_ASSETS[url_path]
         asset_path = os.path.realpath(os.path.join(WEBUI_DIR, name))
         if not asset_path.startswith(os.path.realpath(WEBUI_DIR) + os.sep) \
@@ -530,12 +585,24 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "web asset missing (incomplete install?)")
             return
         try:
+            asset_stats = os.stat(asset_path)
             with open(asset_path, "rb") as asset_file:
                 body = asset_file.read()
         except OSError:
             self._error(404, "web asset missing (incomplete install?)")
             return
-        self._send(200, body, content_type)
+        etag = '"%x-%x"' % (asset_stats.st_mtime_ns, asset_stats.st_size)
+        if_none_match = self.headers.get("If-None-Match")
+        if if_none_match and (if_none_match.strip() == "*" or etag in if_none_match):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            return
+        self._send(200, body, content_type,
+                   extra_headers={"ETag": etag,
+                                  "Cache-Control": "public, max-age=86400"})
 
     def _api_config_post(self):
         """Update root_dir and/or user settings; persist to config.json."""
@@ -577,42 +644,64 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "directory not found (or outside root)")
             return
         root = root_real()
-        entries = []
         try:
-            with os.scandir(full) as scandir_iter:
-                for entry in scandir_iter:
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            kind = "dir"
-                        elif entry.is_file(follow_symlinks=False):
-                            kind = kind_of(entry.name)
-                        else:
-                            continue
-                        if kind == "other":
-                            # Non-media files are deliberately not listed
-                            # (the lightbox only ever sees entries that were
-                            # listed, so they're simply out of scope).
-                            continue
-                        file_stats = entry.stat(follow_symlinks=False)
-                        rel_path = os.path.relpath(entry.path, root).replace(os.sep, "/")
-                        browse_entry = {
-                            "name": entry.name,
-                            "rel": rel_path,
-                            "kind": kind,
-                            "size": 0 if kind == "dir" else file_stats.st_size,
-                            "mtime": int(file_stats.st_mtime),
-                            "ctime": int(file_stats.st_mtime) if kind == "dir"
-                            else creation_time(entry.path, file_stats),
-                        }
-                        if kind == "dir" and preview:
-                            browse_entry["preview"] = _folder_preview(entry.path, root)
-                        entries.append(browse_entry)
-                    except OSError:
-                        continue
-        except PermissionError:
-            self._error(403, "permission denied")
+            folder_mtime = int(os.stat(full).st_mtime)
+        except OSError:
+            self._error(404, "directory not found (or outside root)")
             return
-        entries.sort(key=lambda entry: (entry["kind"] != "dir", entry["name"].lower()))
+        entries = None
+        with _browse_cache_lock:
+            cached = _browse_cache.get(full)
+            if cached is not None and cached["mtime"] == folder_mtime \
+                    and preview in cached["by_preview"]:
+                entries = cached["by_preview"][preview]   # re-visit: O(1) (perf M4)
+                _browse_cache.move_to_end(full)
+        if entries is None:
+            entries = []
+            try:
+                with os.scandir(full) as scandir_iter:
+                    for entry in scandir_iter:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                kind = "dir"
+                            elif entry.is_file(follow_symlinks=False):
+                                kind = kind_of(entry.name)
+                            else:
+                                continue
+                            if kind == "other":
+                                # Non-media files are deliberately not listed
+                                # (the lightbox only ever sees entries that were
+                                # listed, so they're simply out of scope).
+                                continue
+                            file_stats = entry.stat(follow_symlinks=False)
+                            rel_path = os.path.relpath(entry.path, root).replace(os.sep, "/")
+                            browse_entry = {
+                                "name": entry.name,
+                                "rel": rel_path,
+                                "kind": kind,
+                                "size": 0 if kind == "dir" else file_stats.st_size,
+                                "mtime": int(file_stats.st_mtime),
+                                "ctime": int(file_stats.st_mtime) if kind == "dir"
+                                else creation_time(entry.path, file_stats),
+                            }
+                            if kind == "dir" and preview:
+                                browse_entry["preview"] = _folder_preview(entry.path, root)
+                            entries.append(browse_entry)
+                        except OSError:
+                            continue
+            except PermissionError:
+                self._error(403, "permission denied")
+                return
+            entries.sort(key=lambda entry: (entry["kind"] != "dir", entry["name"].lower()))
+            with _browse_cache_lock:
+                slot = _browse_cache.get(full)
+                if slot is not None and slot["mtime"] == folder_mtime:
+                    slot["by_preview"][preview] = entries
+                else:
+                    _browse_cache[full] = {"mtime": folder_mtime,
+                                           "by_preview": {preview: entries}}
+                    while len(_browse_cache) > _BROWSE_CACHE_MAX:
+                        _browse_cache.popitem(last=False)
         parent = None
         if rel_clean:
             parent = os.path.dirname(rel_clean) or ""
@@ -643,7 +732,7 @@ class Handler(BaseHTTPRequestHandler):
         comp_path = None   # composite_path() is deterministic — cheap check
         try:
             candidate = composite_path(full, items, preview_width)
-            if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+            if nonempty_file(candidate):   # one os.stat (perf M5)
                 comp_path = candidate
         except Exception:
             comp_path = None
@@ -825,7 +914,38 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
 
-        chunk_size = 1 << 16
+        # Zero-copy os.sendfile where the platform supports it (perf L2):
+        # the old 64 KB read/write loop spent real CPU on LAN video
+        # streaming.  If sendfile is unavailable, or fails before sending
+        # a single byte, fall back to a 1 MB read loop.
+        in_fd = None
+        try:
+            in_fd = os.open(full, os.O_RDONLY)
+            sent = 0
+            try:
+                while sent < length:
+                    written = os.sendfile(self.request.fileno(), in_fd,
+                                          offset=start + sent,
+                                          count=length - sent)
+                    if written == 0:
+                        break      # file shrank after the stat — send the rest we have
+                    sent += written
+                return
+            except AttributeError:
+                pass               # no os.sendfile (Windows) — use the read loop
+            except _CONN_ERRORS:
+                raise
+            except OSError:
+                if sent:
+                    self.close_connection = True   # partially sent: the stream
+                    return                         # can't rewind — drop the connection
+        finally:
+            if in_fd is not None:
+                try:
+                    os.close(in_fd)
+                except OSError:
+                    pass
+        chunk_size = 1 << 20
         with open(full, "rb") as file_to_serve:
             file_to_serve.seek(start)
             remaining = length

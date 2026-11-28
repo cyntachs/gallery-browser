@@ -156,6 +156,20 @@ def set_value(key, value):
         _config[key] = value
 
 
+def nonempty_file(path):
+    """True when `path` is a regular file with size > 0.
+
+    One os.stat() instead of os.path.isfile() + os.path.getsize() (two
+    syscalls): this check runs per tile on hot paths (thumbnail/composite
+    cache lookups, preview-status polls) — perf review M5.  os.stat and
+    os.path.isfile agree on symlink semantics (both follow links)."""
+    try:
+        file_stats = os.stat(path)
+    except OSError:
+        return False
+    return file_stats.st_size > 0
+
+
 def ensure_cache_dirs():
     # THUMB_DIR lives inside CACHE_DIR, so creating it creates both.
     os.makedirs(THUMB_DIR, exist_ok=True)
