@@ -1,4 +1,8 @@
 /* ===========================================================================
+ * Program  : Gallery Browser (Tailwind edition) — web UI
+ * Author   : cyntachs
+ * Requires : modern browser (ES modules, fetch, async/await), served by
+ *            the Gallery Browser server (Python 3.12+)
  * core.js — shared foundation of the Gallery Browser UI.
  *
  * Holds everything used by more than one of the other modules:

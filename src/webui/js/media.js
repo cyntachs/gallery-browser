@@ -1,4 +1,8 @@
 /* ===========================================================================
+ * Program  : Gallery Browser (Tailwind edition) — web UI
+ * Author   : cyntachs
+ * Requires : modern browser (ES modules, fetch, async/await), served by
+ *            the Gallery Browser server (Python 3.12+)
  * media.js — <video>/<audio> lifecycle.
  *
  * A <video> that is removed from the DOM (or even just hidden) can keep its

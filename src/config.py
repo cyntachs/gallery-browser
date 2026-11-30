@@ -1,38 +1,52 @@
-"""Constants, configuration handling, and root/path safety helpers.
+"""Gallery Browser — configuration & path safety (src/config.py)
+
+Program : Gallery Browser (Tailwind edition) — portable gallery file browser
+Author  : cyntachs
+Summary : Constants, config.json handling, and root/path safety helpers.
+Requires: Python 3.8+ (standard library only)
 
 Everything that knows *where* the program lives and *what* it's locked to
 lives here, so the other modules stay focused on their single job.
 """
 
+from __future__ import annotations
+
 import json
 import os
-import sys
 import threading
 
-VERSION = "1.3.0"
+from .log import log_warn
+
+
+# ---------------------------------------------------------------------------
+# 1. Global constants & configuration
+# ---------------------------------------------------------------------------
+
+VERSION: str = "1.3.0"
 
 # src/ sits inside the program folder; BASE_DIR is that folder, so that
 # config.json and cache/ are always created next to the launcher script.
-SRC_DIR = os.path.dirname(os.path.abspath(__file__))
-BASE_DIR = os.path.dirname(SRC_DIR)
+SRC_DIR: str = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR: str = os.path.dirname(SRC_DIR)
 
-CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
-CACHE_DIR = os.path.join(BASE_DIR, "cache")
-THUMB_DIR = os.path.join(CACHE_DIR, "thumbs")
-SCAN_CACHE_PATH = os.path.join(CACHE_DIR, "scan.json")
-WEBUI_DIR = os.path.join(SRC_DIR, "webui")
+CONFIG_PATH: str = os.path.join(BASE_DIR, "config.json")
+CACHE_DIR: str = os.path.join(BASE_DIR, "cache")
+THUMB_DIR: str = os.path.join(CACHE_DIR, "thumbs")
+SCAN_CACHE_PATH: str = os.path.join(CACHE_DIR, "scan.json")
+WEBUI_DIR: str = os.path.join(SRC_DIR, "webui")
 
-IMAGE_EXTS = {
+# file extensions counted as media (lower-case, dot included)
+IMAGE_EXTS: set = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff",
     ".avif", ".heic", ".heif", ".svg", ".ico",
 }
-VIDEO_EXTS = {
+VIDEO_EXTS: set = {
     ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".avi", ".wmv", ".flv",
     ".mpg", ".mpeg", ".ogv", ".ts", ".m2ts", ".3gp",
 }
 
 # explicit types so playback works even where mimetypes has no mapping
-MIME_BY_EXT = {
+MIME_BY_EXT: dict = {
     ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime",
     ".webm": "video/webm", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
     ".wmv": "video/x-ms-wmv", ".flv": "video/x-flv", ".mpg": "video/mpeg",
@@ -45,13 +59,14 @@ MIME_BY_EXT = {
     ".ico": "image/x-icon",
 }
 
-MAX_SCAN_ENTRIES = 100000
-MAX_THUMB_BYTES = 8 * 1024 * 1024
+# hard safety caps for generated artefacts / index size
+MAX_SCAN_ENTRIES: int = 100000
+MAX_THUMB_BYTES: int = 8 * 1024 * 1024
 
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # per-user UI settings (persisted in config.json under "settings")
-# --------------------------------------------------------------------------
-SETTINGS_DEFAULTS = {
+# ---------------------------------------------------------------------------
+SETTINGS_DEFAULTS: dict = {
     # keep the scroll position when navigating between folders
     # (False = always start a new folder at the top, browser-like)
     "preserve_scroll": False,
@@ -62,7 +77,7 @@ SETTINGS_DEFAULTS = {
     "folder_preview": True,
 }
 
-DEFAULTS = {
+DEFAULTS: dict = {
     "root_dir": "",            # empty → directory the server was started in
     "host": "127.0.0.1",       # use 0.0.0.0 to allow LAN access
     "port": 8377,
@@ -74,19 +89,25 @@ DEFAULTS = {
     "settings": dict(SETTINGS_DEFAULTS),
 }
 
-_cfg_lock = threading.Lock()
-_config = dict(DEFAULTS)
+# live config + its guard lock (the only mutable state in this module)
+_cfg_lock: threading.Lock = threading.Lock()
+_config: dict = dict(DEFAULTS)
 _config["settings"] = dict(SETTINGS_DEFAULTS)
 
 
-# --------------------------------------------------------------------------
-# config load / save
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 2. Core logic — config load / save / access
+# ---------------------------------------------------------------------------
 
-def load_config():
+def load_config() -> dict:
+    """Read config.json (if any) over the defaults into the live config.
+
+    Corrupt/unreadable files are tolerated: the server must start even
+    with a half-written config.json, falling back to defaults.
+    """
     global _config
     with _cfg_lock:
-        data = {}
+        data: dict = {}
         if os.path.isfile(CONFIG_PATH):
             try:
                 with open(CONFIG_PATH, "r", encoding="utf-8") as config_file:
@@ -112,7 +133,9 @@ def load_config():
         return config
 
 
-def save_config():
+def save_config() -> None:
+    """Persist the live config to config.json; never fatal (convention 10:
+    graceful failure — log, notify, keep running)."""
     with _cfg_lock:
         config = dict(_config)
         config["settings"] = dict(_config["settings"])
@@ -120,23 +143,25 @@ def save_config():
         os.makedirs(BASE_DIR, exist_ok=True)
         with open(CONFIG_PATH, "w", encoding="utf-8") as config_file:
             json.dump(config, config_file, indent=2)
-    except Exception as e:  # never fatal
-        print("warning: could not save config.json:", e, file=sys.stderr)
+    except Exception as exc:
+        log_warn("could not save config.json: %r" % (exc,), "CFG")
 
 
-def get_config():
+def get_config() -> dict:
     """Return a snapshot copy of the live config.
 
     The caller can read any field without holding the lock; later changes
-    to the live config are not visible in the returned copy."""
+    to the live config are not visible in the returned copy.
+    """
     with _cfg_lock:
         snapshot = dict(_config)
         snapshot["settings"] = dict(_config["settings"])
         return snapshot
 
 
-def merge_settings(patch):
-    """Merge a dict of user settings into the live config (known keys only)."""
+def merge_settings(patch: object) -> None:
+    """Merge a dict of user settings into the live config (known keys only,
+    coerced to bool). Non-dict input is ignored."""
     if not isinstance(patch, dict):
         return
     with _cfg_lock:
@@ -147,22 +172,29 @@ def merge_settings(patch):
         _config["settings"] = current
 
 
-def set_root(root_dir):
+def set_root(root_dir: str) -> None:
+    """Point the live config at a new root directory."""
     set_value("root_dir", root_dir)
 
 
-def set_value(key, value):
+def set_value(key: str, value: object) -> None:
+    """Set one key of the live config (caller persists via save_config())."""
     with _cfg_lock:
         _config[key] = value
 
 
-def nonempty_file(path):
+# ---------------------------------------------------------------------------
+# 3. Utility functions — file checks, dirs, root/path safety
+# ---------------------------------------------------------------------------
+
+def is_nonempty_file(path: str) -> bool:
     """True when `path` is a regular file with size > 0.
 
     One os.stat() instead of os.path.isfile() + os.path.getsize() (two
     syscalls): this check runs per tile on hot paths (thumbnail/composite
     cache lookups, preview-status polls) — perf review M5.  os.stat and
-    os.path.isfile agree on symlink semantics (both follow links)."""
+    os.path.isfile agree on symlink semantics (both follow links).
+    """
     try:
         file_stats = os.stat(path)
     except OSError:
@@ -170,23 +202,25 @@ def nonempty_file(path):
     return file_stats.st_size > 0
 
 
-def ensure_cache_dirs():
+def ensure_cache_dirs() -> None:
+    """Create cache/ and cache/thumbs/ (no-op when they already exist)."""
     # THUMB_DIR lives inside CACHE_DIR, so creating it creates both.
     os.makedirs(THUMB_DIR, exist_ok=True)
 
 
-# --------------------------------------------------------------------------
-# root / path safety
-# --------------------------------------------------------------------------
-
-def root_real():
+def get_real_root() -> str:
+    """The root directory as an absolute, symlink-resolved path."""
     return os.path.realpath(get_config()["root_dir"])
 
 
-def safe_resolve(rel):
+def safe_resolve(rel: object) -> tuple:
     """Map a (possibly relative) path to a real path inside the root.
-    Returns (full_path, rel_clean) or (None, None) when outside the root."""
-    root = root_real()
+
+    Returns (full_path, rel_clean) or (None, None) when the target escapes
+    the root — the single escape-hatch check for every endpoint that takes
+    a user-supplied path.
+    """
+    root = get_real_root()
     rel = (rel or "").replace("\\", "/")
     if os.path.isabs(rel):
         full = os.path.realpath(rel)
@@ -204,7 +238,8 @@ def safe_resolve(rel):
     return full, (rel_clean if rel_clean != "." else "")
 
 
-def kind_of(name):
+def classify_kind(name: str) -> str:
+    """Classify a file name by extension: "image" | "video" | "other"."""
     ext = os.path.splitext(name)[1].lower()
     if ext in IMAGE_EXTS:
         return "image"

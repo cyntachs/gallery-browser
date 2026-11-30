@@ -1,4 +1,20 @@
-"""Command-line entry point: parse args, load config, serve."""
+"""Gallery Browser — command-line entry point (src/main.py)
+
+Program : Gallery Browser (Tailwind edition) — portable gallery file browser
+Author  : cyntachs
+Summary : Parse args, load config, start the HTTP server, serve.
+Requires: Python 3.12+ (standard library only; checked at startup)
+
+Exit codes:
+  0  normal shutdown (Ctrl+C)
+  2  command-line usage error (argparse)
+  3  --root directory missing or not a directory
+  4  TCP port could not be bound (in use / not permitted)
+  5  Python version too old (checked in src/__init__.py)
+  1  any other unexpected startup failure
+"""
+
+from __future__ import annotations
 
 import argparse
 import os
@@ -14,17 +30,26 @@ from .config import (
     ensure_cache_dirs,
     get_config,
     load_config,
-    root_real,
+    get_real_root,
     save_config,
     set_root,
     set_value,
 )
 from .httpd import Handler, QuietThreadingHTTPServer
+from .log import log_warn
 from .scan import prescan
 from .thumbnails import FFMPEG
 
 
-def main():
+# ---------------------------------------------------------------------------
+# 1. Entry point
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    """Create the environment, start the server, enter the main loop
+    (convention 13: three-phase startup). Returns the process exit code."""
+
+    # -- phase 1: command line + application environment -------------------
     parser = argparse.ArgumentParser(
         description="Portable gallery file browser (Python stdlib only).")
     parser.add_argument("--root", help="root directory the browser is locked to")
@@ -32,12 +57,16 @@ def main():
     parser.add_argument("--host", help="interface to bind (127.0.0.1 or 0.0.0.0)")
     parser.add_argument("--open", action="store_true",
                         help="open the web UI in a browser on start")
-    args = parser.parse_args()
+    args = parser.parse_args()   # usage errors exit 2 (argparse)
 
     load_config()
     if args.root:
         if not os.path.isdir(args.root):
-            parser.error(f"--root directory does not exist: {args.root}")
+            # distinct exit code (3) so a bad --root is distinguishable
+            # from a CLI misuse (2) in scripts/automation
+            print(f"[Error]: --root directory does not exist: {args.root}",
+                  file=sys.stderr)
+            return 3
         set_root(os.path.abspath(args.root))
     if args.port:
         set_value("port", args.port)
@@ -48,18 +77,27 @@ def main():
     # First gallery scan in the background right away (perf M3): the root is
     # known, so the first /api/gallery request usually finds a ready scan
     # instead of paying for a full tree walk in its own request thread.
-    prescan(root_real())
+    prescan(get_real_root())
 
+    # -- phase 2: bring up the service -------------------------------------
     config = get_config()
     try:
         port = int(config["port"])
     except (TypeError, ValueError):
         # a corrupted config.json must not take the server down at startup
-        print(f"warning: invalid port in config.json, using {DEFAULTS['port']}",
-              file=sys.stderr)
+        log_warn("[CONFIG] invalid port in config.json, using %d"
+                 % int(DEFAULTS["port"]))
         port = int(DEFAULTS["port"])
     host = config["host"]
-    httpd = QuietThreadingHTTPServer((host, port), Handler)
+    try:
+        httpd = QuietThreadingHTTPServer((host, port), Handler)
+    except OSError as exc:
+        # distinct exit code (4): the port is taken or not permitted
+        print(f"[Error]: cannot listen on {host}:{port} — {exc}",
+              file=sys.stderr)
+        return 4
+
+    # startup banner: user-facing feedback (not debug output), so stdout
     url = f"http://{host if host != '0.0.0.0' else '127.0.0.1'}:{port}/"
     print(f"Gallery Browser v{VERSION}")
     print(f"  root:    {config['root_dir']}")
@@ -70,14 +108,18 @@ def main():
     print("  stop with Ctrl+C")
 
     if args.open:
+        # delay the browser so the first paint isn't a connection refusal
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
+    # -- phase 3: main execution loop ---------------------------------------
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\nbye")
-        httpd.server_close()
+        print("\nbye")          # cooperative shutdown (convention 10)
+    finally:
+        httpd.server_close()   # release the socket regardless of exit path
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

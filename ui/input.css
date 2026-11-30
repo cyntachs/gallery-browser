@@ -1,3 +1,14 @@
+/* Gallery Browser — UI stylesheet source (ui/input.css)
+
+   Program  : Gallery Browser (Tailwind edition) — portable gallery file browser
+   Author   : cyntachs
+   Summary  : Tailwind source compiled to src/webui/tailwind.css (npm run build).
+   Requires : Tailwind CSS 3.4+ (devDependency, see package.json)
+
+   Note: the compiled src/webui/tailwind.css is a build artifact and is not
+   hand-edited; this file is the single source of truth for custom rules.
+*/
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;

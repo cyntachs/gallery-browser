@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Gallery Browser — launcher.
+"""Gallery Browser — launcher (gallery_browser.py)
 
-The implementation lives in the ``src/`` package (Python 3 standard
-library only, no installs required), so the whole folder stays portable:
-copy it anywhere and run
+Program : Gallery Browser (Tailwind edition) — portable gallery file browser
+Author  : cyntachs
+Summary : Thin launcher; the implementation lives in the src/ package.
+Requires: Python 3.12+ (standard library only, no installs required)
+
+The whole folder stays portable: copy it anywhere and run
 
     python3 gallery_browser.py --root /path/to/your/media --open
 
@@ -19,4 +22,4 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from src.main import main  # noqa: E402
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

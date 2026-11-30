@@ -1,4 +1,8 @@
 /* ===========================================================================
+ * Program  : Gallery Browser (Tailwind edition) — web UI
+ * Author   : cyntachs
+ * Requires : modern browser (ES modules, fetch, async/await), served by
+ *            the Gallery Browser server (Python 3.12+)
  * cards.js — grid rendering.
  *
  * Turns the current entries (visible() from core.js) into <figure> cards
