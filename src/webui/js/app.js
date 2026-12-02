@@ -1,4 +1,8 @@
 /* ===========================================================================
+ * Program  : Gallery Browser — web UI
+ * Author   : cyntachs
+ * Requires : modern browser (ES modules, fetch, async/await), served by
+ *            the Gallery Browser server (Python 3.12+)
  * app.js — entry module (loaded from index.html as type="module", so it
  * runs after the DOM is parsed and all imports are evaluated).
  *

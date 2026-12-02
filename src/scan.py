@@ -1,4 +1,9 @@
-"""Recursive gallery scan (media index) with an on-disk cache.
+"""Gallery Browser — recursive scan & gallery index (src/scan.py)
+
+Program : Gallery Browser — portable gallery file browser
+Author  : cyntachs
+Summary : In-memory + on-disk media index with incremental re-scan.
+Requires: Python 3.8+ (standard library only)
 
 Gallery mode needs *every* media file under the root; walking the tree on
 every page load would be slow on large libraries, so the scan result is
@@ -46,9 +51,10 @@ startup, so the first ``/api/gallery`` request usually finds a ready scan
 instead of paying for a full tree walk in the request thread.
 """
 
+from __future__ import annotations
+
 import json
 import os
-import sys
 import threading
 import time
 from collections import OrderedDict
@@ -58,21 +64,24 @@ from .config import (
     SCAN_CACHE_PATH,
     ensure_cache_dirs,
     get_config,
-    kind_of,
+    classify_kind,
 )
 from .ctime import creation_time
+from .log import log_error
 
-CACHE_VERSION = 3      # v3 stores the per-dir maps used by the incremental
-                       # rescan (v1/v2 caches are rejected → one-time rescan)
-_SORT_CACHE_MAX = 64   # distinct (filter,kind,sort,dir) results to keep
 
 # ---------------------------------------------------------------------------
-# in-memory scan state (perf pass P1)
+# 1. Global constants & in-memory scan state (perf pass P1)
 # ---------------------------------------------------------------------------
-_mem = None       # {"root","t","entries","direct","dirs","mtime","_gen"}
-_mem_lock = threading.Lock()
-_gen = 0          # bumped on every _mem swap; lets a background disk write
-                  # tell "the state I was writing" from "a newer state"
+
+CACHE_VERSION: int = 3   # v3 stores the per-dir maps used by the incremental
+                         # rescan (v1/v2 caches are rejected → one-time rescan)
+_SORT_CACHE_MAX: int = 64  # distinct (filter,kind,sort,dir) results to keep
+
+_mem = None      # {"root","t","entries","direct","dirs","mtime","_gen"}
+_mem_lock: threading.Lock = threading.Lock()
+_gen: int = 0    # bumped on every _mem swap; lets a background disk write
+                 # tell "the state I was writing" from "a newer state"
 
 # (scan generation, filter_lower, kind, sort, direction) -> filtered+sorted
 # list. The generation is unique per installed scan (bumped on every _mem
@@ -80,27 +89,27 @@ _gen = 0          # bumped on every _mem swap; lets a background disk write
 # older scan; the cache is also cleared on every swap as a second guard.
 # OrderedDict so hits can move the key to the end and the eviction below
 # is a true LRU (perf M1).
-_sort_cache = OrderedDict()
+_sort_cache: "OrderedDict" = OrderedDict()
 
-_rescan_lock = threading.Lock()
-_rescan_in_flight = False
+_rescan_lock: threading.Lock = threading.Lock()
+_rescan_in_flight: bool = False
 
-_write_lock = threading.Lock()
-_write_queued = False
+_write_lock: threading.Lock = threading.Lock()
+_write_queued: bool = False
 
 
 # ---------------------------------------------------------------------------
-# tree walking (full + incremental)
+# 2. Tree walking (full + incremental)
 # ---------------------------------------------------------------------------
 
-def _scan_dir_listing(dir_path, root):
+def _scan_dir_listing(dir_path: str, root: str) -> tuple:
     """List ONE directory: (media entries directly inside it, sub-dirs).
 
     The sub-dir list carries each child's mtime (from the dirent's own
     stat — no extra syscall).  Used by both the full walk and the
     incremental re-scan."""
-    entries = []
-    subdirs = []
+    entries: list = []
+    subdirs: list = []
     try:
         dir_items = os.scandir(dir_path)
     except OSError:
@@ -112,7 +121,7 @@ def _scan_dir_listing(dir_path, root):
                     dir_stats = dirent.stat(follow_symlinks=False)
                     subdirs.append((dirent.path, int(dir_stats.st_mtime_ns)))
                 elif dirent.is_file(follow_symlinks=False):
-                    kind = kind_of(dirent.name)
+                    kind = classify_kind(dirent.name)
                     if kind not in ("image", "video"):
                         continue
                     file_stats = dirent.stat(follow_symlinks=False)
@@ -128,11 +137,11 @@ def _scan_dir_listing(dir_path, root):
                         "ctime": creation_time(dirent.path, file_stats),
                     })
             except OSError:
-                continue
+                continue        # vanished/unreadable entry — keep scanning
     return entries, subdirs
 
 
-def _walk_full(root, max_entries=MAX_SCAN_ENTRIES):
+def _walk_full(root: str, max_entries: int = MAX_SCAN_ENTRIES) -> tuple:
     """Full tree walk: (sorted flat entries, direct, dirs).
 
     `direct` maps an absolute dir path to the media entries directly
@@ -140,8 +149,8 @@ def _walk_full(root, max_entries=MAX_SCAN_ENTRIES):
     flat list is the same one the pre-v3 cache held, re-derived here by
     concatenation so the per-dir maps are the single source of truth.
     """
-    direct = {}
-    dirs = {}
+    direct: dict = {}
+    dirs: dict = {}
     try:
         root_mtime = int(os.stat(root).st_mtime_ns)
     except OSError:
@@ -162,8 +171,8 @@ def _walk_full(root, max_entries=MAX_SCAN_ENTRIES):
     return flat, direct, dirs
 
 
-def _rescan_incremental(root, prev_direct, prev_dirs,
-                        max_entries=MAX_SCAN_ENTRIES):
+def _rescan_incremental(root: str, prev_direct: dict, prev_dirs: dict,
+                        max_entries: int = MAX_SCAN_ENTRIES) -> tuple:
     """Re-walk only what changed since the previous walk (perf H3).
 
     Every directory is stat'ed (O(dirs), not O(files)), but the file
@@ -177,11 +186,11 @@ def _rescan_incremental(root, prev_direct, prev_dirs,
     direct = dict(prev_direct)
     dirs = dict(prev_dirs)
     # previous walk's tree, indexed parent dir → [child dirs]
-    children_of = {}
+    children_of: dict = {}
     for dir_path in prev_direct:
         children_of.setdefault(os.path.dirname(dir_path), []).append(dir_path)
 
-    def drop_subtree(dir_path):
+    def drop_subtree(dir_path: str) -> None:
         direct.pop(dir_path, None)
         dirs.pop(dir_path, None)
         for child in children_of.pop(dir_path, []):
@@ -233,18 +242,98 @@ def _rescan_incremental(root, prev_direct, prev_dirs,
     return flat, direct, dirs
 
 
-def scan_root(root, max_entries=MAX_SCAN_ENTRIES):
+# ---------------------------------------------------------------------------
+# 3. Public scan API
+# ---------------------------------------------------------------------------
+
+def scan_root(root: str, max_entries: int = MAX_SCAN_ENTRIES) -> list:
     """Walk the root tree and return the list of media files (sorted by name).
 
     Each entry carries ``name_l`` (``name.lower()``), precomputed once here
     so the hot filter/sort paths in ``get_gallery()`` never call
-    ``.lower()`` again.
-    """
+    ``.lower()`` again."""
     flat, _direct, _dirs = _walk_full(root, max_entries)
     return flat
 
 
-def _gallery_sorted(entries, sort_key, direction):
+def prescan(root: str) -> None:
+    """Start a background scan of ``root`` (perf M3).
+
+    Called at server startup, where the root is already known: the first
+    ``/api/gallery`` request then usually finds a ready scan instead of
+    running ``scan_root()`` in its own request thread (seconds of pure
+    wait on big roots).  No-ops when a scan is already in flight."""
+    _rescan_async(root)
+
+
+# ---------------------------------------------------------------------------
+# 4. Request path: filtering, sorting, pagination
+# ---------------------------------------------------------------------------
+
+def get_gallery(root: str, filter_text: str = "", offset: int = 0,
+                limit: int = 300, sort: str = "name", direction: int = 1,
+                kind: str = "all") -> tuple:
+    """Return (entries_page, total). Uses the in-memory scan cache.
+
+    Sorting, text filtering and the media-type filter are applied to the
+    *entire* set before pagination, so every page is ordered and filtered
+    consistently. The filter+sort result is cached per
+    (entries, filter, kind, sort, direction), so page fetches that differ
+    only by ``offset`` (infinite scroll) are a plain slice.
+
+    `direction` is 1 (ascending) or -1 (descending); `kind` is
+    all | image | video; `filter_text` is matched case-insensitively
+    against each file name."""
+    now = time.time()
+    cache_ttl = float(get_config().get("scan_ttl", 60))
+    entries, scan_gen = _load_entries(root, now, cache_ttl)
+
+    filter_lower = filter_text.lower() if filter_text else ""
+    key = (scan_gen, filter_lower, kind, sort, direction)
+    ordered = _sort_cache.get(key)
+    if ordered is not None:
+        _sort_cache.move_to_end(key)   # LRU touch (perf M1)
+    else:
+        filtered = entries
+        if filter_lower:
+            filtered = [entry for entry in filtered
+                        if filter_lower in entry["name_l"]]
+        if kind in ("image", "video"):
+            filtered = [entry for entry in filtered
+                        if entry.get("kind") == kind]
+        ordered = sort_gallery(filtered, sort, direction)
+        while len(_sort_cache) >= _SORT_CACHE_MAX:
+            # evict the single oldest key (perf M1) — the old clear()
+            # dropped the hot unfiltered result after 64 distinct filters
+            # (hits move keys to the end, so first = least recently used)
+            _sort_cache.popitem(last=False)
+        _sort_cache[key] = ordered
+
+    total = len(ordered)
+    offset = max(0, min(int(offset), total))
+    limit = max(1, min(int(limit), 2000))
+    page = ordered[offset:offset + limit]
+    # name_l is internal bookkeeping — keep it out of the wire format
+    return [{k: v for k, v in entry.items() if k != "name_l"} for entry in page], total
+
+
+def clear_scan_cache() -> None:
+    """Drop the in-memory scan state and delete the on-disk cache file.
+
+    Called when the root changes. A background write already in flight may
+    recreate the file; a load for the new root treats the old-root cache as
+    unusable, so that is harmless."""
+    global _mem
+    with _mem_lock:
+        _mem = None
+        _sort_cache.clear()
+    try:
+        os.remove(SCAN_CACHE_PATH)
+    except OSError:
+        pass
+
+
+def sort_gallery(entries: list, sort_key: str, direction: int) -> list:
     """Sort the (cached) gallery list without mutating it.
 
     `sort_key` is name | size | ctime | kind; `direction` is 1 (ascending)
@@ -266,17 +355,18 @@ def _gallery_sorted(entries, sort_key, direction):
 
 
 # ---------------------------------------------------------------------------
-# on-disk cache (restart optimization) — read/write helpers
+# 5. On-disk cache (restart optimization) — read/write helpers
 # ---------------------------------------------------------------------------
 
-def _cache_file_mtime():
+def get_cache_file_mtime() -> float | None:
+    """mtime of the on-disk scan cache, or None when it doesn't exist."""
     try:
         return os.stat(SCAN_CACHE_PATH).st_mtime
     except OSError:
         return None
 
 
-def _load_disk_cache():
+def _load_disk_cache() -> dict | None:
     """Read the on-disk scan cache.
 
     Returns a fresh state dict ({root, t, entries, direct, dirs, mtime,
@@ -321,10 +411,10 @@ def _load_disk_cache():
         gen = _gen
     return {"root": cache["root"], "t": t, "entries": flat,
             "direct": direct, "dirs": dirs,
-            "mtime": _cache_file_mtime(), "_gen": gen}
+            "mtime": get_cache_file_mtime(), "_gen": gen}
 
 
-def _schedule_disk_write():
+def _schedule_disk_write() -> None:
     """Queue a background write of the current in-memory scan cache.
 
     Debounced: at most one writer thread runs at a time; a scan that lands
@@ -332,8 +422,7 @@ def _schedule_disk_write():
     check (the stale payload is dropped in favour of the newer state).
     The snapshot is a shallow dict copy; the incremental rescan never
     mutates a previous state's per-dir dict or lists in place, so the
-    writer always sees a consistent view.
-    """
+    writer always sees a consistent view."""
     global _write_queued
     with _write_lock:
         if _write_queued:
@@ -352,15 +441,15 @@ def _schedule_disk_write():
                            snapshot["_gen"])).start()
 
 
-def _write_disk_worker(root, t, direct, dirs, gen):
+def _write_disk_worker(root: str, t: float, direct: dict, dirs: dict,
+                       gen: int) -> None:
     """Background ``json.dump`` of the scan cache (atomic via a .part file).
 
     A ~560 ms ``json.dump`` must never sit in the request path, so this
     runs on a worker thread. Compact separators (perf M6) keep the file
     ~9 % smaller and the dump ~10 % faster than the default. If the
     in-memory state changed while the write was in flight, the *current*
-    state is written next instead.
-    """
+    state is written next instead."""
     global _write_queued
     try:
         ensure_cache_dirs()
@@ -372,7 +461,7 @@ def _write_disk_worker(root, t, direct, dirs, gen):
         os.replace(tmp_path, SCAN_CACHE_PATH)
         written_mtime = os.stat(SCAN_CACHE_PATH).st_mtime
     except Exception as exc:
-        sys.stderr.write("scan cache write failed: %r\n" % (exc,))
+        log_error("[SCAN] cache write failed: %r" % (exc,))
         with _write_lock:
             _write_queued = False
         return
@@ -395,7 +484,7 @@ def _write_disk_worker(root, t, direct, dirs, gen):
         _write_queued = False
 
 
-def _rescan_async(root):
+def _rescan_async(root: str) -> None:
     """Start at most one background re-scan of ``root`` (stale-while-revalidate)."""
     global _rescan_in_flight
     with _rescan_lock:
@@ -406,17 +495,9 @@ def _rescan_async(root):
                      name="gallery-rescan").start()
 
 
-def prescan(root):
-    """Start a background scan of ``root`` (perf M3).
-
-    Called at server startup, where the root is already known: the first
-    ``/api/gallery`` request then usually finds a ready scan instead of
-    running ``scan_root()`` in its own request thread (seconds of pure
-    wait on big roots).  No-ops when a scan is already in flight."""
-    _rescan_async(root)
-
-
-def _rescan_worker(root):
+def _rescan_worker(root: str) -> None:
+    """Background re-scan body: incremental when possible, full otherwise,
+    then install the new state and schedule the disk write."""
     global _rescan_in_flight, _mem, _gen
     try:
         with _mem_lock:
@@ -432,8 +513,9 @@ def _rescan_worker(root):
                 flat, direct, dirs = _rescan_incremental(
                     root, prev["direct"], prev["dirs"])
             except Exception as exc:
-                sys.stderr.write(
-                    "incremental rescan failed, doing full rescan: %r\n" % (exc,))
+                log_error(
+                    "[SCAN] incremental rescan failed, doing full rescan: %r"
+                    % (exc,))
         if flat is None:
             flat, direct, dirs = _walk_full(root)
         t = time.time()
@@ -443,17 +525,17 @@ def _rescan_worker(root):
             _gen += 1
             _mem = {"root": root, "t": t, "entries": flat,
                     "direct": direct, "dirs": dirs,
-                    "mtime": _cache_file_mtime(), "_gen": _gen}
+                    "mtime": get_cache_file_mtime(), "_gen": _gen}
             _sort_cache.clear()
         _schedule_disk_write()
     except Exception as exc:
-        sys.stderr.write("gallery background rescan failed: %r\n" % (exc,))
+        log_error("[SCAN] background rescan failed: %r" % (exc,))
     finally:
         with _rescan_lock:
             _rescan_in_flight = False
 
 
-def _load_entries(root, now, ttl):
+def _load_entries(root: str, now: float, ttl: float) -> tuple:
     """Return (parsed in-memory entry list, scan generation) for ``root``.
 
     The generation is unique per installed scan state; callers use it to key
@@ -463,13 +545,12 @@ def _load_entries(root, now, ttl):
     Precedence: fresh in-memory state → in-memory state (stale: served now,
     background re-scan) → on-disk cache (restart optimization, same stale
     handling) → synchronous full scan (first run, unknown root, or the
-    cache file was removed/rewritten externally).
-    """
+    cache file was removed/rewritten externally)."""
     global _mem, _gen
     with _mem_lock:
         mem = _mem
     if mem is not None and mem["root"] == root:
-        if _cache_file_mtime() != mem["mtime"]:
+        if get_cache_file_mtime() != mem["mtime"]:
             # the file changed under us (external write or deletion) —
             # re-derive the state from disk below
             with _mem_lock:
@@ -492,7 +573,7 @@ def _load_entries(root, now, ttl):
             _gen += 1
             _mem = {"root": root, "t": t, "entries": entries,
                     "direct": direct, "dirs": dirs,
-                    "mtime": _cache_file_mtime(), "_gen": _gen}
+                    "mtime": get_cache_file_mtime(), "_gen": _gen}
             _sort_cache.clear()
             gen = _gen
         _schedule_disk_write()
@@ -505,67 +586,3 @@ def _load_entries(root, now, ttl):
         return disk["entries"], disk["_gen"]
     _rescan_async(root)                # stale on-disk cache: serve + refresh
     return disk["entries"], disk["_gen"]
-
-
-def get_gallery(root, filter_text="", offset=0, limit=300,
-                sort="name", direction=1, kind="all"):
-    """Return (entries_page, total). Uses the in-memory scan cache.
-
-    Sorting, text filtering and the media-type filter are applied to the
-    *entire* set before pagination, so every page is ordered and filtered
-    consistently. The filter+sort result is cached per
-    (entries, filter, kind, sort, direction), so page fetches that differ
-    only by ``offset`` (infinite scroll) are a plain slice.
-
-    `direction` is 1 (ascending) or -1 (descending); `kind` is
-    all | image | video; `filter_text` is matched case-insensitively
-    against each file name.
-    """
-    now = time.time()
-    cache_ttl = float(get_config().get("scan_ttl", 60))
-    entries, scan_gen = _load_entries(root, now, cache_ttl)
-
-    filter_lower = filter_text.lower() if filter_text else ""
-    key = (scan_gen, filter_lower, kind, sort, direction)
-    ordered = _sort_cache.get(key)
-    if ordered is not None:
-        _sort_cache.move_to_end(key)   # LRU touch (perf M1)
-    else:
-        filtered = entries
-        if filter_lower:
-            filtered = [entry for entry in filtered
-                        if filter_lower in entry["name_l"]]
-        if kind in ("image", "video"):
-            filtered = [entry for entry in filtered
-                        if entry.get("kind") == kind]
-        ordered = _gallery_sorted(filtered, sort, direction)
-        while len(_sort_cache) >= _SORT_CACHE_MAX:
-            # evict the single oldest key (perf M1) — the old clear()
-            # dropped the hot unfiltered result after 64 distinct filters
-            # (hits move keys to the end, so first = least recently used)
-            _sort_cache.popitem(last=False)
-        _sort_cache[key] = ordered
-
-    total = len(ordered)
-    offset = max(0, min(int(offset), total))
-    limit = max(1, min(int(limit), 2000))
-    page = ordered[offset:offset + limit]
-    # name_l is internal bookkeeping — keep it out of the wire format
-    return [{k: v for k, v in entry.items() if k != "name_l"} for entry in page], total
-
-
-def clear_scan_cache():
-    """Drop the in-memory scan state and delete the on-disk cache file.
-
-    Called when the root changes. A background write already in flight may
-    recreate the file; a load for the new root treats the old-root cache as
-    unusable, so that is harmless.
-    """
-    global _mem
-    with _mem_lock:
-        _mem = None
-        _sort_cache.clear()
-    try:
-        os.remove(SCAN_CACHE_PATH)
-    except OSError:
-        pass

@@ -1,8 +1,14 @@
-"""Composite folder-preview images: one small JPEG per folder tile.
+"""Gallery Browser — composite folder-preview images (src/preview.py)
+
+Program : Gallery Browser — portable gallery file browser
+Author  : cyntachs
+Summary : One small 2x2 grid JPEG per folder tile, built & cached with ffmpeg.
+Requires: Python 3.8+ (standard library only); optional: ffmpeg on PATH
+          (without it composites are simply never produced)
 
 Instead of the client loading up to four separate thumbnail images per
 folder tile, the server composes the folder's up-to-four newest media
-frames into a *single* 16:10 image (2×2 grid; 1×1 / 1×2 / 2+1 layouts for
+frames into a *single* 16:10 image (2x2 grid; 1x1 / 1x2 / 2+1 layouts for
 fewer items) with ffmpeg, and caches it under ``cache/fpcomp/``.  Each
 folder tile then costs exactly one tiny request instead of four.
 
@@ -18,83 +24,51 @@ never produced and the server falls back to passing a full-size original
 through for the tile (same as the pre-composite behaviour).
 """
 
+from __future__ import annotations
+
 import hashlib
 import os
 import threading
+from typing import Optional
 
-from .config import CACHE_DIR, MAX_THUMB_BYTES, nonempty_file
+from .config import CACHE_DIR, MAX_THUMB_BYTES, is_nonempty_file
 from .thumbnails import FFMPEG, _run, generate_thumb
 
-COMP_DIR = os.path.join(CACHE_DIR, "fpcomp")
+
+# ---------------------------------------------------------------------------
+# 1. Global constants & configuration
+# ---------------------------------------------------------------------------
+
+# composite images live in their own cache sub-directory (perf review:
+# keeps the thumbnail cache directory scannable without mixing types)
+COMP_DIR: str = os.path.join(CACHE_DIR, "fpcomp")
 
 # per-output-file locks so two threads don't build the same composite twice
-_locks = {}
-_locks_guard = threading.Lock()
+_locks: dict = {}
+_locks_guard: threading.Lock = threading.Lock()
 
 # The composite cache directory only needs creating once per process.  It is
 # touched from the request path (composite_exists() is called once per
 # sub-folder tile, and again every preview-status poll), so it must stay a
 # cheap no-op after first use instead of an os.makedirs() syscall per call.
-_comp_dir_ready = False
-_comp_dir_lock = threading.Lock()
+_comp_dir_ready: bool = False
+_comp_dir_lock: threading.Lock = threading.Lock()
 
 
-def _ensure_comp_dir():
-    global _comp_dir_ready
-    if _comp_dir_ready:
-        return
-    with _comp_dir_lock:
-        if _comp_dir_ready:
-            return
-        os.makedirs(COMP_DIR, exist_ok=True)
-        _comp_dir_ready = True
+# ---------------------------------------------------------------------------
+# 2. Core logic
+# ---------------------------------------------------------------------------
 
-
-def _lock_for(path):
-    """Per-output-path lock (created on first use)."""
-    with _locks_guard:
-        lock = _locks.get(path)
-        if lock is None:
-            lock = threading.Lock()
-            _locks[path] = lock
-        return lock
-
-
-def composite_path(folder, items, width):
-    """Deterministic cache path for the composite of `items` at `width`."""
-    _ensure_comp_dir()
-    key = "%s|%d|%s" % (
-        folder,
-        int(width),
-        "|".join("%s:%d" % (item.get("rel"), item.get("mtime")) for item in items),
-    )
-    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
-    return os.path.join(COMP_DIR, digest + ".jpg")
-
-
-def _layout_sizes(count, cell_width, cell_height):
-    """Per-input (w, h) scales so the finished canvas is always 2W x 2H.
-
-    cell_width/cell_height is the cell size of a 2x2 layout; layouts for
-    fewer items simply let some cells span the full width/height so the
-    canvas never ends up with empty corners."""
-    if count == 1:
-        return [(2 * cell_width, 2 * cell_height)]
-    if count == 2:
-        return [(cell_width, 2 * cell_height)] * 2
-    if count == 3:
-        return [(cell_width, cell_height), (cell_width, cell_height),
-                (2 * cell_width, cell_height)]
-    return [(cell_width, cell_height)] * 4
-
-
-def generate_composite(folder, items, root, width):
+def generate_composite(folder: str, items: list, root: str,
+                       width: int) -> Optional[str]:
     """Compose up to four items into a single 16:10 JPEG tile.
 
     Each item first gets a small cached thumbnail (video poster frames use
     the existing mid-video seek logic), then one ffmpeg filter pass resizes
     and stacks them.  Returns the composite cache path, or None when it
     could not be produced (no ffmpeg, no decodable items, ...).
+    Never raises — a failed composite must never take the browse path down
+    (convention 10: graceful failure).
     """
     if not FFMPEG:
         return None
@@ -104,11 +78,11 @@ def generate_composite(folder, items, root, width):
     width = max(64, int(width))
     cell_width = max(16, (width // 2) & ~1)   # 2x2 -> composite = width
     cell_height = max(16, int(cell_width * 5 / 8) & ~1)   # 16:10 overall
-    out_path = composite_path(folder, items, width)
-    if nonempty_file(out_path):
+    out_path = get_composite_path(folder, items, width)
+    if is_nonempty_file(out_path):
         return out_path
-    with _lock_for(out_path):
-        if nonempty_file(out_path):
+    with _get_lock_for(out_path):
+        if is_nonempty_file(out_path):
             return out_path
         # Build into a temp path, then atomically rename into place.  The
         # file is only ever visible to readers in its complete form.
@@ -120,13 +94,13 @@ def generate_composite(folder, items, root, width):
                 pass
 
         # 1) small per-item frames (cached; idempotent; per-file locked)
-        thumb_paths = []
+        thumb_paths: list = []
         for item in items:
             try:
                 item_path = os.path.join(root, item["rel"].replace("/", os.sep))
                 item_stats = os.stat(item_path)
             except (KeyError, TypeError, OSError):
-                continue
+                continue        # item vanished since the scan — skip it
             thumb = generate_thumb(
                 item_path, item_stats.st_size, int(item.get("mtime") or 0),
                 cell_width, item.get("kind") or "image")
@@ -138,9 +112,9 @@ def generate_composite(folder, items, root, width):
 
         # 2) one filter pass: cover-scale each frame, stack into 2W x 2H
         count = len(thumb_paths)
-        sizes = _layout_sizes(count, cell_width, cell_height)
-        inputs = []
-        parts = []
+        sizes = get_layout_sizes(count, cell_width, cell_height)
+        inputs: list = []
+        parts: list = []
         for index, (thumb_path, (tile_width, tile_height)) in enumerate(
                 zip(thumb_paths, sizes)):
             inputs += ["-i", thumb_path]
@@ -172,7 +146,7 @@ def generate_composite(folder, items, root, width):
         try:
             _run(cmd, timeout=30)
         except Exception:
-            pass
+            pass            # ffmpeg failed → the stat below finds nothing
         try:
             part_stats = os.stat(part_path)
         except OSError:
@@ -187,13 +161,71 @@ def generate_composite(folder, items, root, width):
         return None
 
 
-def composite_exists(folder, items, width):
+def composite_exists(folder: str, items: list, width) -> bool:
     """Cheap check: is this folder's composite already cached?
 
     One os.stat() (perf M5): this runs per sub-folder tile on every
     browse request and on every 2.5 s preview-status poll."""
     try:
-        path = composite_path(folder, items, int(width))
-        return nonempty_file(path)
+        path = get_composite_path(folder, items, int(width))
+        return is_nonempty_file(path)
     except Exception:
         return False
+
+
+def get_composite_path(folder: str, items: list, width: int) -> str:
+    """Deterministic cache path for the composite of `items` at `width`
+    (same inputs always give the same file — no metadata needed)."""
+    _ensure_comp_dir()
+    key = "%s|%d|%s" % (
+        folder,
+        int(width),
+        "|".join("%s:%d" % (item.get("rel"), item.get("mtime"))
+                 for item in items),
+    )
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
+    return os.path.join(COMP_DIR, digest + ".jpg")
+
+
+# ---------------------------------------------------------------------------
+# 3. Utility functions / helpers
+# ---------------------------------------------------------------------------
+
+def _ensure_comp_dir() -> None:
+    """Create the composite cache directory once per process (see the
+    comment on _comp_dir_ready above)."""
+    global _comp_dir_ready
+    if _comp_dir_ready:
+        return
+    with _comp_dir_lock:
+        if _comp_dir_ready:
+            return
+        os.makedirs(COMP_DIR, exist_ok=True)
+        _comp_dir_ready = True
+
+
+def _get_lock_for(path: str) -> threading.Lock:
+    """Per-output-path lock (created on first use)."""
+    with _locks_guard:
+        lock = _locks.get(path)
+        if lock is None:
+            lock = threading.Lock()
+            _locks[path] = lock
+        return lock
+
+
+def get_layout_sizes(count: int, cell_width: int,
+                     cell_height: int) -> list:
+    """Per-input (w, h) scales so the finished canvas is always 2W x 2H.
+
+    cell_width/cell_height is the cell size of a 2x2 layout; layouts for
+    fewer items simply let some cells span the full width/height so the
+    canvas never ends up with empty corners."""
+    if count == 1:
+        return [(2 * cell_width, 2 * cell_height)]
+    if count == 2:
+        return [(cell_width, 2 * cell_height)] * 2
+    if count == 3:
+        return [(cell_width, cell_height), (cell_width, cell_height),
+                (2 * cell_width, cell_height)]
+    return [(cell_width, cell_height)] * 4
