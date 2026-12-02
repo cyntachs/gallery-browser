@@ -1,6 +1,6 @@
 """Gallery Browser — file birth-time detection (src/ctime.py)
 
-Program : Gallery Browser (Tailwind edition) — portable gallery file browser
+Program : Gallery Browser — portable gallery file browser
 Author  : cyntachs
 Summary : Best-effort "date created" (birth time) lookup for a file.
 Requires: Python 3.8+ (standard library only)

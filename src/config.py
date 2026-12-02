@@ -1,6 +1,6 @@
 """Gallery Browser — configuration & path safety (src/config.py)
 
-Program : Gallery Browser (Tailwind edition) — portable gallery file browser
+Program : Gallery Browser — portable gallery file browser
 Author  : cyntachs
 Summary : Constants, config.json handling, and root/path safety helpers.
 Requires: Python 3.8+ (standard library only)

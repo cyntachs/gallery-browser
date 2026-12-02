@@ -1,6 +1,6 @@
 """Gallery Browser — composite folder-preview images (src/preview.py)
 
-Program : Gallery Browser (Tailwind edition) — portable gallery file browser
+Program : Gallery Browser — portable gallery file browser
 Author  : cyntachs
 Summary : One small 2x2 grid JPEG per folder tile, built & cached with ffmpeg.
 Requires: Python 3.8+ (standard library only); optional: ffmpeg on PATH

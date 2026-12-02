@@ -1,6 +1,6 @@
 """Gallery Browser — command-line entry point (src/main.py)
 
-Program : Gallery Browser (Tailwind edition) — portable gallery file browser
+Program : Gallery Browser — portable gallery file browser
 Author  : cyntachs
 Summary : Parse args, load config, start the HTTP server, serve.
 Requires: Python 3.12+ (standard library only; checked at startup)

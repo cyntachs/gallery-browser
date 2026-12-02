@@ -1,5 +1,5 @@
 /* ===========================================================================
- * Program  : Gallery Browser (Tailwind edition) — web UI
+ * Program  : Gallery Browser — web UI
  * Author   : cyntachs
  * Requires : modern browser (ES modules, fetch, async/await), served by
  *            the Gallery Browser server (Python 3.12+)

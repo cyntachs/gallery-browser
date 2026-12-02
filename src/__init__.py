@@ -1,6 +1,6 @@
-"""Gallery Browser (Tailwind edition) — a portable gallery file browser.
+"""Gallery Browser — a portable gallery file browser.
 
-Program : Gallery Browser (Tailwind edition) — portable gallery file browser
+Program : Gallery Browser — portable gallery file browser
 Author  : cyntachs
 Summary : Package marker + Python version gate (3.12+ required).
 Requires: Python 3.12+ (standard library only)

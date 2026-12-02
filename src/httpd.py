@@ -1,6 +1,6 @@
 """Gallery Browser — HTTP layer (src/httpd.py)
 
-Program : Gallery Browser (Tailwind edition) — portable gallery file browser
+Program : Gallery Browser — portable gallery file browser
 Author  : cyntachs
 Summary : Request routing, file streaming (Range), and web UI asset serving.
 Requires: Python 3.12+ (standard library only; sys.exception() is used to

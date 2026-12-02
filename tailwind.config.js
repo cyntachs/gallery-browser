@@ -1,7 +1,7 @@
 /**
- * Gallery Browser (Tailwind edition) — Tailwind config (tailwind.config.js)
+ * Gallery Browser — Tailwind config (tailwind.config.js)
  *
- * Program  : Gallery Browser (Tailwind edition) — portable gallery file browser
+ * Program  : Gallery Browser — portable gallery file browser
  * Author   : cyntachs
  * Summary  : Palette, custom animation, and content scan paths for the UI build.
  * Requires : Node.js + Tailwind CSS 3.4+ (devDependencies, see package.json)

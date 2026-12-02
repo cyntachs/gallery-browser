@@ -1,6 +1,6 @@
 """Gallery Browser — recursive scan & gallery index (src/scan.py)
 
-Program : Gallery Browser (Tailwind edition) — portable gallery file browser
+Program : Gallery Browser — portable gallery file browser
 Author  : cyntachs
 Summary : In-memory + on-disk media index with incremental re-scan.
 Requires: Python 3.8+ (standard library only)

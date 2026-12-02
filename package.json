@@ -1,8 +1,8 @@
 {
-  "name": "gallery-browser-tw",
+  "name": "gallery-browser",
   "version": "1.3.0",
   "private": true,
-  "description": "Gallery Browser (Tailwind edition) — UI stylesheet is built with Tailwind CSS",
+  "description": "Gallery Browser",
   "scripts": {
     "build": "tailwindcss -i ui/input.css -o src/webui/tailwind.css --minify",
     "watch": "tailwindcss -i ui/input.css -o src/webui/tailwind.css --watch"

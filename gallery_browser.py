@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Gallery Browser — launcher (gallery_browser.py)
 
-Program : Gallery Browser (Tailwind edition) — portable gallery file browser
+Program : Gallery Browser — portable gallery file browser
 Author  : cyntachs
 Summary : Thin launcher; the implementation lives in the src/ package.
 Requires: Python 3.12+ (standard library only, no installs required)

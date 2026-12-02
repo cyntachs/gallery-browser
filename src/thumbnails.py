@@ -1,6 +1,6 @@
 """Gallery Browser — thumbnail & poster generation (src/thumbnails.py)
 
-Program : Gallery Browser (Tailwind edition) — portable gallery file browser
+Program : Gallery Browser — portable gallery file browser
 Author  : cyntachs
 Summary : JPEG thumbnail / video poster-frame generation via ffmpeg.
 Requires: Python 3.8+ (standard library only); optional: ffmpeg + ffprobe

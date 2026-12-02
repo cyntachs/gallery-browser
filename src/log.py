@@ -1,6 +1,6 @@
 """Gallery Browser — centralized logging helper (src/log.py)
 
-Program : Gallery Browser (Tailwind edition) — portable gallery file browser
+Program : Gallery Browser — portable gallery file browser
 Author  : cyntachs
 Summary : Single, tagged logging/debug entry point for the whole server.
 Requires: Python 3.8+ (standard library only)
