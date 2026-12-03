@@ -25,6 +25,7 @@ import os
 import struct
 import sys
 import time
+from .log import log_info
 
 # ---------------------------------------------------------------------------
 # 1. Constants & module state
@@ -61,23 +62,26 @@ def creation_time(path: str, stat_result: os.stat_result) -> int:
     `stat_result` is the os.stat() result for `path`; the path itself is
     only needed for the Linux statx(2) branch.  Never raises: callers
     rely on the st_mtime fallback for sorting and display."""
-    # 1) platforms that give it to us directly (macOS / Windows)
-    birthtime = getattr(stat_result, "st_birthtime", None)
-    if birthtime:
-        return int(birthtime)
-    # 1.5) when birthtime does not work
-    birthtime = getattr(stat_result, "st_ctime", None)
-    if birthtime:
-            return int(birthtime)
-    # 2) Linux: ask the kernel for the birth time via statx(2)
-    if sys.platform.startswith("linux"):
-        _ensure_statx_binding()
-        if _statx_call is not None:
-            birthtime = _lookup_btime(path)
-            if birthtime is not None:
-                return birthtime
-    # 3) fallback: time of last modification (mtime seems to work best than ctime)
+    # mtime is more reliable
     return int(stat_result.st_mtime)
+
+    # 1) platforms that give it to us directly (macOS / Windows)
+    # birthtime = getattr(stat_result, "st_birthtime", None)
+    # if birthtime:
+    #     return int(birthtime)
+    # # 1.5) when birthtime does not work
+    # birthtime = getattr(stat_result, "st_ctime", None)
+    # if birthtime:
+    #     return int(birthtime)
+    # 2) Linux: ask the kernel for the birth time via statx(2)
+    # if sys.platform.startswith("linux"):
+    #     _ensure_statx_binding()
+    #     if _statx_call is not None:
+    #         birthtime = _lookup_btime(path)
+    #         if birthtime is not None:
+    #             log_info("linx birthtime")
+    #             return birthtime
+    # 3) fallback: time of last modification (mtime seems to work best than ctime)
 
 
 # ---------------------------------------------------------------------------
