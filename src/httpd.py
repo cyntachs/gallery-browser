@@ -76,6 +76,16 @@ _PREVIEW_CACHE_PATH: str = os.path.join(CACHE_DIR, "folder_previews.json")
 _preview_lock: threading.Lock = threading.Lock()
 _preview_cache: "OrderedDict" = OrderedDict()  # folder path -> {"mtime": int, "items": [...], "warmed": bool}
 _warming: set = set()  # folders queued or in-flight in the warm-up pool
+# Folders whose composite build was actually attempted and failed, mapped
+# to the folder's mtime at failure time.  This map — and only this map —
+# backs the terminal "failed" status in /api/preview-status (H1 fix: a
+# folder that is merely *not built yet* reports "warming", never "failed",
+# so the client can no longer latch a transient state as permanent).
+# The mark is sticky: a failed folder is NOT re-enqueued while its content
+# is unchanged (that would oscillate warming→failed forever for a folder
+# whose build can never succeed); when files are added/removed inside it
+# (mtime change) the mark lifts and the next visit retries the build.
+_preview_failed: dict = {}
 
 # Debounced persistence of the preview list.
 #
@@ -259,6 +269,7 @@ def _reset_preview_state() -> None:
     with _preview_lock:
         _preview_cache = OrderedDict()
         _warming.clear()
+        _preview_failed.clear()
     with _browse_cache_lock:
         _browse_cache.clear()
     while True:   # discard queued-but-unstarted warm jobs
@@ -294,6 +305,8 @@ def _warm_worker() -> None:
         if job is None:            # shutdown sentinel (reserved)
             _warm_queue.task_done()
             break
+        build_ok = False
+        job_folder_mtime = -1
         try:
             # Unpack inside the try: a malformed job must raise, not kill
             # the worker (the pool never heals) and strand the folder in
@@ -303,7 +316,7 @@ def _warm_worker() -> None:
             # preview_width default (480 px) keeps it sharp on retina screens
             # while staying a few KB even for big originals.
             width = int(get_config()["preview_width"])
-            generate_composite(full, items, root, width)
+            build_ok = generate_composite(full, items, root, width) is not None
         except Exception:
             pass  # the composite is an optimization — never fatal
         finally:
@@ -311,6 +324,16 @@ def _warm_worker() -> None:
                 job_folder = job[0]
                 with _preview_lock:
                     _warming.discard(job_folder)
+                    # H1: only a genuinely failed build marks the folder
+                    # terminal-failed; a success clears any stale mark.
+                    if build_ok:
+                        _preview_failed.pop(job_folder, None)
+                    else:
+                        try:
+                            job_folder_mtime = int(os.stat(job_folder).st_mtime)
+                        except OSError:
+                            job_folder_mtime = -1
+                        _preview_failed[job_folder] = job_folder_mtime
                     cache_entry = _preview_cache.get(job_folder)
                     if cache_entry:
                         cache_entry["warmed"] = True
@@ -362,6 +385,18 @@ def get_folder_preview(full: str, root: str, limit: int = 4) -> list:
         # (which returns immediately) would just re-run on every visit.
         if (FFMPEG and full not in _warming
                 and not composite_exists(full, items, preview_width)):
+            # H1: a previously failed build stays terminal while the folder's
+            # content is unchanged — only an mtime change (files added,
+            # removed or renamed inside) lifts the mark and retries.
+            failed_at = _preview_failed.get(full)
+            if failed_at is not None:
+                try:
+                    now_mtime = int(os.stat(full).st_mtime)
+                except OSError:
+                    now_mtime = -1
+                if now_mtime == failed_at:
+                    return items          # terminal — do not re-enqueue
+                del _preview_failed[full]  # content changed → retry
             _warming.add(full)
             spawn = True
     if spawn:
@@ -849,19 +884,41 @@ class Handler(BaseHTTPRequestHandler):
                             continue
                     except OSError:
                         continue
-                    items = get_current_items(entry.path, root, 4)
+                    # H1 fix: use get_folder_preview (not the read-only
+                    # get_current_items) so a sub-folder that was never
+                    # enqueued is enqueued here too — every folder with
+                    # media is therefore either ready, warming, or truly
+                    # failed.  "failed" can no longer fire transiently.
+                    items = get_folder_preview(entry.path, root)
                     if not items:
                         folders[entry.name] = "none"
                         continue
                     with _preview_lock:
                         is_warming = entry.path in _warming
-                    if composite_exists(entry.path, items, preview_width):
+                        is_failed = entry.path in _preview_failed
+                    if not FFMPEG:
+                        # No compositor: image folders still get a working
+                        # pass-through preview via /preview (honest "ready"),
+                        # video-only folders can never produce one ("failed").
+                        if any(item.get("kind") == "image" for item in items):
+                            folders[entry.name] = "ready"
+                        else:
+                            folders[entry.name] = "failed"
+                    elif composite_exists(entry.path, items, preview_width):
                         folders[entry.name] = "ready"
                     elif is_warming:
                         folders[entry.name] = "warming"
                         warming += 1
-                    else:
+                    elif is_failed:
+                        # terminal: the build was attempted and failed
                         folders[entry.name] = "failed"
+                    else:
+                        # not built yet and not warming — the enqueue above
+                        # guarantees this is transient; report it as
+                        # "warming" so the client keeps polling instead of
+                        # latching a permanent failure (H1).
+                        folders[entry.name] = "warming"
+                        warming += 1
         except OSError:
             self.send_response_body(200, {"folders": {}, "warming": 0})
             return

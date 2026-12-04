@@ -90,6 +90,17 @@ _gen: int = 0    # bumped on every _mem swap; lets a background disk write
 # OrderedDict so hits can move the key to the end and the eviction below
 # is a true LRU (perf M1).
 _sort_cache: "OrderedDict" = OrderedDict()
+# H2 fix: get_gallery() runs in ThreadingHTTPServer handler threads and
+# OrderedDict is not thread-safe — concurrent move_to_end()/popitem()/
+# __setitem__() from several handlers could corrupt its internal linked
+# list. Every access to _sort_cache is therefore guarded by the lock below.
+_sort_cache_lock: threading.Lock = threading.Lock()
+
+
+def _clear_sort_cache() -> None:
+    """Drop the whole filter/sort cache (root change / new scan state)."""
+    with _sort_cache_lock:
+        _sort_cache.clear()
 
 _rescan_lock: threading.Lock = threading.Lock()
 _rescan_in_flight: bool = False
@@ -290,10 +301,14 @@ def get_gallery(root: str, filter_text: str = "", offset: int = 0,
 
     filter_lower = filter_text.lower() if filter_text else ""
     key = (scan_gen, filter_lower, kind, sort, direction)
-    ordered = _sort_cache.get(key)
-    if ordered is not None:
-        _sort_cache.move_to_end(key)   # LRU touch (perf M1)
-    else:
+    # H2 fix: all OrderedDict access under _sort_cache_lock. Two threads
+    # may compute the same missing key concurrently — harmless (same value,
+    # last insert wins); the lock only guards the dict's internals.
+    with _sort_cache_lock:
+        ordered = _sort_cache.get(key)
+        if ordered is not None:
+            _sort_cache.move_to_end(key)   # LRU touch (perf M1)
+    if ordered is None:
         filtered = entries
         if filter_lower:
             filtered = [entry for entry in filtered
@@ -302,12 +317,13 @@ def get_gallery(root: str, filter_text: str = "", offset: int = 0,
             filtered = [entry for entry in filtered
                         if entry.get("kind") == kind]
         ordered = sort_gallery(filtered, sort, direction)
-        while len(_sort_cache) >= _SORT_CACHE_MAX:
-            # evict the single oldest key (perf M1) — the old clear()
-            # dropped the hot unfiltered result after 64 distinct filters
-            # (hits move keys to the end, so first = least recently used)
-            _sort_cache.popitem(last=False)
-        _sort_cache[key] = ordered
+        with _sort_cache_lock:
+            while len(_sort_cache) >= _SORT_CACHE_MAX:
+                # evict the single oldest key (perf M1) — the old clear()
+                # dropped the hot unfiltered result after 64 distinct
+                # filters (hits move keys to the end, so first = LRU)
+                _sort_cache.popitem(last=False)
+            _sort_cache[key] = ordered
 
     total = len(ordered)
     offset = max(0, min(int(offset), total))
@@ -326,7 +342,7 @@ def clear_scan_cache() -> None:
     global _mem
     with _mem_lock:
         _mem = None
-        _sort_cache.clear()
+    _clear_sort_cache()
     try:
         os.remove(SCAN_CACHE_PATH)
     except OSError:
@@ -526,7 +542,7 @@ def _rescan_worker(root: str) -> None:
             _mem = {"root": root, "t": t, "entries": flat,
                     "direct": direct, "dirs": dirs,
                     "mtime": get_cache_file_mtime(), "_gen": _gen}
-            _sort_cache.clear()
+        _clear_sort_cache()
         _schedule_disk_write()
     except Exception as exc:
         log_error("[SCAN] background rescan failed: %r" % (exc,))
@@ -555,7 +571,7 @@ def _load_entries(root: str, now: float, ttl: float) -> tuple:
             # re-derive the state from disk below
             with _mem_lock:
                 _mem = None
-                _sort_cache.clear()
+            _clear_sort_cache()
         else:
             if now - mem["t"] < ttl:
                 return mem["entries"], mem["_gen"]
@@ -574,14 +590,14 @@ def _load_entries(root: str, now: float, ttl: float) -> tuple:
             _mem = {"root": root, "t": t, "entries": entries,
                     "direct": direct, "dirs": dirs,
                     "mtime": get_cache_file_mtime(), "_gen": _gen}
-            _sort_cache.clear()
             gen = _gen
+        _clear_sort_cache()
         _schedule_disk_write()
         return entries, gen
 
     with _mem_lock:
         _mem = disk
-        _sort_cache.clear()
+    _clear_sort_cache()
     if now - disk["t"] < ttl:
         return disk["entries"], disk["_gen"]
     _rescan_async(root)                # stale on-disk cache: serve + refresh
