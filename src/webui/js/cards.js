@@ -95,6 +95,21 @@ function cardFor(entry){
   return card;
 }
 
+/* Drop every registry entry whose rel is no longer in state.entries — i.e.
+ * cards belonging to a DIFFERENT folder (or the previous tree after a root
+ * change). Cards of the current folder that are merely filtered out stay,
+ * so unfiltering still reuses the same DOM nodes. This keeps the invariant
+ * "cardMap only ever holds cards of the current entry list" true even on
+ * paths that skip the normal reconciliation pass (renderGrid's empty-list
+ * early return). */
+function pruneForeignCards(){
+  if(!cardMap.size) return;
+  const entryRels = new Set(state.entries.map(entry => entry.rel));
+  for(const rel of [...cardMap.keys()]){
+    if(!entryRels.has(rel)) dropCard(rel);
+  }
+}
+
 /* ---------------- card building ---------------- */
 
 /* Tile image width (perf H1): grid cards are ~190–250 CSS px, so the
@@ -230,6 +245,7 @@ export function renderGrid(){
   if(!list.length){
     exitVirtual();
     grid.innerHTML = "";        // cardMap keeps (off-DOM) cards for unfiltering
+    pruneForeignCards();        // ...but never cards of some OTHER folder
     empty.hidden = false;
     qs("#emptytext").textContent = state.filter
       ? "No items match “" + state.filter + "”."
@@ -510,10 +526,21 @@ export function reprimedPreviews(){
  * badge stops pulsing and is hidden, and the tile keeps its folder icon
  * instead of pulsing ⏳ forever. The settled state is flagged on the
  * preview wrap element (data-fpfailed) so a late img error can't re-pulse the tile
- * after the server already reported the folder failed. */
-export function reprimeReady(folders){
+ * after the server already reported the folder failed.
+ *
+ * `parentPath` is the rel path of the folder currently being viewed
+ * ("" = root), supplied by browse.js from state.path. folders{} is keyed
+ * by folder BASE NAME, which is unambiguous only while cardMap holds the
+ * current folder's direct children; the parent check below enforces that
+ * explicitly, so a stray card that somehow survives from another folder
+ * (e.g. the early-return path in renderGrid when the list is empty) can
+ * never be settled by a same-named sub-folder of the current view.
+ */
+export function reprimeReady(folders, parentPath){
   if(!folders) return;
+  const prefix = (parentPath || "") ? parentPath + "/" : "";  // "" = root view
   for(const [rel, card] of cardMap){
+    if(rel.slice(0, -rel.split("/").pop().length) !== prefix) continue;  // not a child of the viewed folder — leave untouched
     const previewWrapEl = card.querySelector("[data-fpv]");
     if(!previewWrapEl) continue;
     const badge = card.querySelector("[data-fpvbadge]");

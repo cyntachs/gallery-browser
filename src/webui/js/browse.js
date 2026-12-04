@@ -295,7 +295,9 @@ async function pollPreviewStatus(){
     setPreviewsWarming(response.warming);
     // Show each preview as soon as its own composite is ready — don't
     // hold the whole page until every folder on it has finished.
-    reprimeReady(response.folders);
+    // state.path (captured above, verified still current) scopes the
+    // base-name-keyed status map to THIS folder's direct children.
+    reprimeReady(response.folders, state.path);
     if(response.warming === 0) stopPreviewPolling();
   }catch(err){ /* transient error — keep polling on the next tick */ }
 }

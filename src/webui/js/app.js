@@ -46,9 +46,11 @@ async function changeRoot(){
       method:"POST", headers:{"Content-Type":"application/json"},
       body: JSON.stringify({root_dir: nextRoot.trim()})
     });
+    const rootChanged = info.root_dir !== response.root_dir;
     info.root_dir = response.root_dir;
     qs("#rootbtn").textContent = shortRoot(response.root_dir);
     clearHistory();      // old paths belong to the previous tree
+    if(rootChanged) resetSearchFilter();   // a filter from the old tree must not silently apply to the new one
     navigate("");
   }catch(err){ alert("Could not change root: " + err.message); }
 }
@@ -102,6 +104,20 @@ async function saveSettings(){
 
 /* Search box: 200 ms debounce while the user types. */
 let searchDebounceTimer = null;
+
+/* Clear the search filter everywhere it lives: state, the input box, and
+ * any pending debounce timer. Used when the root changes — a filter that
+ * matched in the old tree would otherwise silently hide entries in the
+ * new one (and the pending timer would even re-arm it a moment later).
+ * When rootChanged is true the state is reset; a plain Escape still goes
+ * through the keydown handler below, which does the same thing. */
+function resetSearchFilter(){
+  clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = null;
+  state.filter = "";
+  qs("#search").value = "";
+}
+
 qs("#search").addEventListener("input", (event) => {
   state.filter = event.target.value.trim();
   clearTimeout(searchDebounceTimer);
