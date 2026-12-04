@@ -33,6 +33,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -425,6 +426,75 @@ def get_image_ctype(path: str, default: str = "image/jpeg") -> str:
 # ---------------------------------------------------------------------------
 # 5. HTTP handler
 # ---------------------------------------------------------------------------
+
+# M4: Range-header parsing for serve_file().  RFC 9110 lets a server ignore
+# a Range header it does not understand (→ full 200) or answer an
+# unsatisfiable one with 416; multi-range requests get a proper
+# multipart/byteranges 206 instead of silently degrading to 200.
+_RANGE_UNIT_RE = re.compile(r"^\s*bytes\s*=\s*(.*)$", re.IGNORECASE)
+_RANGE_SPEC_RE = re.compile(r"^\s*(\d*)-(\d*)\s*$")
+
+
+def _parse_range_header(header, size):
+    """Parse a Range header into a list of inclusive (start, end) spans.
+
+    Returns None when the header must be ignored (absent, not a ``bytes=``
+    unit, empty/malformed spec list, or every spec syntactically invalid —
+    RFC 9110 §14.1.1: a server that cannot parse the header may ignore it
+    and serve the full representation).  Returns an empty list when the
+    header parsed but no spec is satisfiable (→ 416).  Overlapping specs
+    are served as given (servers MAY coalesce; we do not).
+    """
+    if not header:
+        return None
+    unit_match = _RANGE_UNIT_RE.match(header)
+    if not unit_match:
+        return None
+    specs = [part for part in unit_match.group(1).split(",") if part.strip()]
+    if not specs:
+        return None
+    if size <= 0:
+        # an empty file has no satisfiable byte range
+        return [] if any(_RANGE_SPEC_RE.match(part) for part in specs) else None
+    spans = []
+    parsed = 0
+    for part in specs:
+        spec_match = _RANGE_SPEC_RE.match(part)
+        if not spec_match:
+            continue
+        parsed += 1
+        first_text, last_text = spec_match.group(1), spec_match.group(2)
+        if first_text == "" and last_text == "":
+            continue                            # "bytes=-" is not a range
+        if first_text == "":
+            # suffix range: the last N bytes
+            n = int(last_text)
+            if n <= 0:
+                malformed += 1
+                continue
+            start = max(0, size - n)
+            end = size - 1
+        elif last_text == "":
+            start = int(first_text)
+            end = size - 1
+        else:
+            start = int(first_text)
+            end = min(int(last_text), size - 1)
+        if start > end or start >= size:
+            continue                            # unsatisfiable spec — drop it
+        spans.append((start, end))
+    if not spans:
+        # nothing satisfiable: 416 when at least one spec was well-formed
+        # (the client asked for bytes that cannot exist), ignore → full 200
+        # when the header was garbage (RFC 9110 permits ignoring it)
+        return [] if parsed else None
+    return spans
+
+
+def _multipart_boundary():
+    """Random-per-response boundary for multipart/byteranges bodies (M4)."""
+    return uuid.uuid4().hex
+
 
 class Handler(BaseHTTPRequestHandler):
     """Handler: REQUEST HANDLER — one instance per client connection.
@@ -995,47 +1065,81 @@ class Handler(BaseHTTPRequestHandler):
         self.serve_file(full, file_stats, content_type)
 
     def serve_file(self, full, file_stats, content_type):
-        """Stream a file with single-Range support (needed for video seek)."""
-        size = file_stats.st_size
-        range_header = self.headers.get("Range")
-        start, end = 0, size - 1
-        partial = False
-        if range_header:
-            range_match = re.match(r"^\s*bytes=(\d*)-(\d*)\s*$", range_header)
-            if range_match:
-                start_text, end_text = range_match.group(1), range_match.group(2)
-                if start_text == "" and end_text != "":   # suffix: last N bytes
-                    start = max(0, size - int(end_text))
-                    end = size - 1
-                elif start_text != "" and end_text == "":
-                    start = int(start_text)
-                    end = size - 1
-                else:
-                    start, end = int(start_text), min(int(end_text), size - 1)
-                if start > end or start >= size:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                partial = True
+        """Stream a file with HTTP Range support (video seek + M4).
 
-        code = 206 if partial else 200
-        length = end - start + 1
-        self.send_response(code)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(length))
+        Single-range requests keep the zero-copy sendfile path; multi-range
+        requests get a proper ``multipart/byteranges`` 206; unsatisfiable
+        ranges get 416; unparseable headers are ignored per RFC 9110
+        (full 200).  ``Content-Length`` is always exact, so keep-alive
+        framing stays correct in every branch.
+        """
+        size = file_stats.st_size
+        spans = _parse_range_header(self.headers.get("Range"), size)
+        if spans is not None and not spans:
+            # well-formed header, nothing satisfiable (e.g. start >= size)
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if spans is None:
+            # no / ignored Range header → full representation
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self._send_file_body(full, [(0, size - 1)] if size else [])
+            return
+
+        if len(spans) == 1:
+            start, end = spans[0]
+            self.send_response(206)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self._send_file_body(full, [(start, end)])
+            return
+
+        # M4: multi-range → multipart/byteranges 206 (RFC 9110 §14.3.1)
+        boundary = _multipart_boundary()
+        part_heads = []
+        total = 0
+        for start, end in spans:
+            head = (f"--{boundary}\r\n"
+                    f"Content-Type: {content_type}\r\n"
+                    f"Content-Range: bytes {start}-{end}/{size}\r\n"
+                    f"\r\n").encode("utf-8")
+            part_heads.append(head)
+            total += len(head) + (end - start + 1) + 2   # +2: CRLF separator
+        closing = f"--{boundary}--\r\n".encode("utf-8")
+        total += len(closing)
+        self.send_response(206)
+        self.send_header("Content-Type",
+                         f"multipart/byteranges; boundary={boundary}")
+        self.send_header("Content-Length", str(total))
         self.send_header("Accept-Ranges", "bytes")
-        if partial:
-            self.send_header("Content-Range",
-                             f"bytes {start}-{end}/{size}")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
+        self._send_multipart_body(full, spans, part_heads, closing)
 
-        # Zero-copy os.sendfile where the platform supports it (perf L2):
-        # the old 64 KB read/write loop spent real CPU on LAN video
-        # streaming.  If sendfile is unavailable, or fails before sending
-        # a single byte, fall back to a 1 MB read loop.
+    def _send_file_body(self, full, spans):
+        """Write the bytes of one or more inclusive (start, end) spans.
+
+        Zero-copy os.sendfile where the platform supports it (perf L2):
+        the old 64 KB read/write loop spent real CPU on LAN video
+        streaming.  If sendfile is unavailable, or fails before sending
+        a single byte, fall back to a 1 MB read loop.
+        """
+        if not spans:
+            return
+        start, end = spans[0]
+        length = end - start + 1
         in_fd = None
         try:
             in_fd = os.open(full, os.O_RDONLY)
@@ -1073,6 +1177,54 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk_data)
                 remaining -= len(chunk_data)
+
+    def _send_multipart_body(self, full, spans, part_heads, closing):
+        """Write a multipart/byteranges body (M4): part headers + bytes +
+        CRLF separators + closing boundary.  Uses the same sendfile/read-loop
+        fallback strategy as _send_file_body()."""
+        chunk_size = 1 << 20
+        if hasattr(os, "sendfile"):
+            # sendfile path: absolute offset per call (offset=0 would mean
+            # "from the start of the file", not "from the current position")
+            in_fd = None
+            try:
+                in_fd = os.open(full, os.O_RDONLY)
+                for head, (start, end) in zip(part_heads, spans):
+                    self.wfile.write(head)
+                    remaining = end - start + 1
+                    pos = start
+                    while remaining > 0:
+                        piece = os.sendfile(self.request.fileno(), in_fd,
+                                            offset=pos, count=remaining)
+                        if piece == 0:
+                            break      # file shrank after the stat
+                        pos += piece
+                        remaining -= piece
+                    self.wfile.write(b"\r\n")
+                self.wfile.write(closing)
+                return
+            except _CONN_ERRORS:
+                raise
+            finally:
+                if in_fd is not None:
+                    try:
+                        os.close(in_fd)
+                    except OSError:
+                        pass
+        # read-loop fallback: no os.sendfile (Windows) — stream each span
+        with open(full, "rb") as file_to_serve:
+            for head, (start, end) in zip(part_heads, spans):
+                self.wfile.write(head)
+                file_to_serve.seek(start)
+                remaining = end - start + 1
+                while remaining > 0:
+                    chunk_data = file_to_serve.read(min(chunk_size, remaining))
+                    if not chunk_data:
+                        break
+                    self.wfile.write(chunk_data)
+                    remaining -= len(chunk_data)
+                self.wfile.write(b"\r\n")
+            self.wfile.write(closing)
 
 
 # ---------------------------------------------------------------------------

@@ -18,7 +18,8 @@ multi-MB on-disk cache — it is a sub-millisecond slice:
 
 * the parsed scan is held in ``_mem``; the on-disk file is (re)read only
   when the in-memory copy is absent, stale for this root, or the file's
-  mtime changed (written by something else) — the file remains a restart
+  mtime changed by an external writer — our own debounced writes are
+  recognised through ``_own_write_mtime`` (M2) — the file remains a restart
   optimization;
 * the filtered+sorted list is cached per (entries, filter, kind, sort,
   direction), the only thing that changes between page fetches is the
@@ -107,6 +108,12 @@ _rescan_in_flight: bool = False
 
 _write_lock: threading.Lock = threading.Lock()
 _write_queued: bool = False
+
+# M2: mtime of the most recent scan.json write performed by THIS process.
+# _load_entries() uses it to tell "our own debounced writer moved the file"
+# apart from "something external rewrote it" — without it, every server-side
+# write made the next request re-parse the whole multi-MB cache file.
+_own_write_mtime: float | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -339,7 +346,7 @@ def clear_scan_cache() -> None:
     Called when the root changes. A background write already in flight may
     recreate the file; a load for the new root treats the old-root cache as
     unusable, so that is harmless."""
-    global _mem
+    global _mem, _own_write_mtime
     with _mem_lock:
         _mem = None
     _clear_sort_cache()
@@ -347,6 +354,7 @@ def clear_scan_cache() -> None:
         os.remove(SCAN_CACHE_PATH)
     except OSError:
         pass
+    _own_write_mtime = None
 
 
 def sort_gallery(entries: list, sort_key: str, direction: int) -> list:
@@ -466,7 +474,7 @@ def _write_disk_worker(root: str, t: float, direct: dict, dirs: dict,
     ~9 % smaller and the dump ~10 % faster than the default. If the
     in-memory state changed while the write was in flight, the *current*
     state is written next instead."""
-    global _write_queued
+    global _write_queued, _own_write_mtime
     try:
         ensure_cache_dirs()
         tmp_path = SCAN_CACHE_PATH + ".part"
@@ -474,8 +482,13 @@ def _write_disk_worker(root: str, t: float, direct: dict, dirs: dict,
             json.dump({"v": CACHE_VERSION, "root": root, "t": t,
                        "dirs": dirs, "direct": direct},
                       cache_file, separators=(",", ":"))
+        # M2: publish our write's mtime BEFORE the rename so a concurrent
+        # reader can never mistake our own write for an external change
+        # (os.replace preserves the file's mtime, so the post-rename stat
+        # would have been identical).
+        written_mtime = os.stat(tmp_path).st_mtime
+        _own_write_mtime = written_mtime
         os.replace(tmp_path, SCAN_CACHE_PATH)
-        written_mtime = os.stat(SCAN_CACHE_PATH).st_mtime
     except Exception as exc:
         log_error("[SCAN] cache write failed: %r" % (exc,))
         with _write_lock:
@@ -566,13 +579,23 @@ def _load_entries(root: str, now: float, ttl: float) -> tuple:
     with _mem_lock:
         mem = _mem
     if mem is not None and mem["root"] == root:
-        if get_cache_file_mtime() != mem["mtime"]:
-            # the file changed under us (external write or deletion) —
-            # re-derive the state from disk below
-            with _mem_lock:
-                _mem = None
-            _clear_sort_cache()
-        else:
+        file_mtime = get_cache_file_mtime()
+        if file_mtime != mem["mtime"]:
+            if file_mtime is not None and file_mtime == _own_write_mtime:
+                # M2: this is our own debounced writer, not an external
+                # change — adopt the new stamp and keep serving from memory
+                # instead of re-parsing the whole cache file.
+                with _mem_lock:
+                    if _mem is mem:
+                        mem["mtime"] = file_mtime
+            else:
+                # the file changed under us (external write or deletion) —
+                # re-derive the state from disk below
+                with _mem_lock:
+                    _mem = None
+                _clear_sort_cache()
+                mem = None
+        if mem is not None:
             if now - mem["t"] < ttl:
                 return mem["entries"], mem["_gen"]
             _rescan_async(root)        # stale-while-revalidate

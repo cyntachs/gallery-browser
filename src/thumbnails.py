@@ -37,9 +37,13 @@ from .config import (
 FFMPEG: Optional[str] = shutil.which("ffmpeg")
 FFPROBE: Optional[str] = shutil.which("ffprobe")
 
-# per-output-file locks so two threads don't generate the same thumb twice
-_thumb_locks: dict = {}
-_thumb_locks_guard: threading.Lock = threading.Lock()
+# M3: fixed-size lock pool instead of a per-output-path dict that grew
+# without bound (one Lock per unique path, never evicted). Two threads
+# generating the same thumb still serialise on the same lock; distinct
+# paths that share a slot merely serialise too — harmless, since ffmpeg
+# work is already capped process-wide by the semaphore below.
+_LOCK_POOL_SIZE = 64
+_thumb_lock_pool: list = [threading.Lock() for _ in range(_LOCK_POOL_SIZE)]
 
 # Process-wide cap on concurrent ffprobe+ffmpeg work (perf review H4):
 # /thumb misses used to run the probe+encode inline in the request thread,
@@ -159,13 +163,8 @@ def _run(cmd: list, timeout: int) -> subprocess.CompletedProcess:
 
 
 def _get_lock_for(path: str) -> threading.Lock:
-    """Per-output-path lock (created on first use)."""
-    with _thumb_locks_guard:
-        lock = _thumb_locks.get(path)
-        if lock is None:
-            lock = threading.Lock()
-            _thumb_locks[path] = lock
-        return lock
+    """Lock for an output path (fixed pool — M3, bounded memory)."""
+    return _thumb_lock_pool[hash(path) % _LOCK_POOL_SIZE]
 
 
 def _compute_scale(width: int, src_width: int, src_height: int) -> Optional[str]:

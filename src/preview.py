@@ -43,9 +43,13 @@ from .thumbnails import FFMPEG, _run, generate_thumb
 # keeps the thumbnail cache directory scannable without mixing types)
 COMP_DIR: str = os.path.join(CACHE_DIR, "fpcomp")
 
-# per-output-file locks so two threads don't build the same composite twice
-_locks: dict = {}
-_locks_guard: threading.Lock = threading.Lock()
+# M3: fixed-size lock pool instead of a per-output-path dict that grew
+# without bound (one Lock per unique path, never evicted). Two threads
+# building the same composite still serialise on the same lock; distinct
+# paths that share a slot merely serialise too — harmless, since ffmpeg
+# work is already capped process-wide by the thumbnails semaphore.
+_LOCK_POOL_SIZE = 64
+_lock_pool: list = [threading.Lock() for _ in range(_LOCK_POOL_SIZE)]
 
 # The composite cache directory only needs creating once per process.  It is
 # touched from the request path (composite_exists() is called once per
@@ -205,13 +209,8 @@ def _ensure_comp_dir() -> None:
 
 
 def _get_lock_for(path: str) -> threading.Lock:
-    """Per-output-path lock (created on first use)."""
-    with _locks_guard:
-        lock = _locks.get(path)
-        if lock is None:
-            lock = threading.Lock()
-            _locks[path] = lock
-        return lock
+    """Lock for an output path (fixed pool — M3, bounded memory)."""
+    return _lock_pool[hash(path) % _LOCK_POOL_SIZE]
 
 
 def get_layout_sizes(count: int, cell_width: int,
