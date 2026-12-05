@@ -385,7 +385,14 @@ function renderWindow(list){
   for(const child of [...grid.children]){
     if(child === v.top || child === v.bottom || child.tagName !== "FIGURE") continue;
     const idx = child.__vindex;
-    if(idx === undefined || idx < startIdx || idx >= endIdx) child.remove();
+    if(idx === undefined || idx < startIdx || idx >= endIdx){
+      // H4: a parked card's hover video must not keep streaming while
+      // detached from the DOM — stopHoverVideo pauses it, drops its src
+      // and unregisters it from activeHoverVideos (the renderGrid /
+      // resetGrid paths already call stopAllVideos for the whole grid).
+      stopHoverVideo(child);
+      child.remove();
+    }
   }
 
   // place the window's cards (explicit row + column: the grid fills each

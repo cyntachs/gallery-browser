@@ -25,6 +25,7 @@ Endpoints
 from __future__ import annotations
 
 import gzip
+import ipaddress
 import json
 import mimetypes
 import os
@@ -595,6 +596,61 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return None
 
+    def _host_is_local(self) -> bool:
+        """True when the request's Host header addresses the server by IP
+        literal or the name "localhost" (review finding H1).
+
+        A DNS-rebinding attack points an attacker-registered hostname
+        (evil.com) at the victim's loopback adapter: the browser then
+        sends Host: evil.com while the TCP connection still reaches this
+        server, and same-origin policy no longer protects the data.
+        Rejecting every Host that is not a bare IP or "localhost" breaks
+        the attack — an attacker page can never make the browser emit
+        such a Host header unless the page itself was served from one,
+        in which case it is same-origin anyway.  Hostnames are rejected
+        on purpose: they are exactly what rebinding controls.  LAN access
+        via http://192.168.x.y:port keeps working — an IP literal is not
+        rebindable.
+        """
+        hostport = (self.headers.get("Host") or "").strip()
+        if not hostport:
+            return False                      # HTTP/1.1 requires a Host
+        if hostport.startswith("["):          # [::1] or [::1]:port
+            end = hostport.find("]")
+            if end < 0:
+                return False
+            host, rest = hostport[1:end], hostport[end + 1:]
+            if rest and not (rest[0] == ":" and rest[1:].isdigit()):
+                return False
+        else:                                 # name or IPv4[:port]
+            host, sep, port = hostport.partition(":")
+            if sep and not port.isdigit():
+                return False
+        if host.lower() == "localhost":
+            return True
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return True
+
+    def _origin_is_own(self) -> bool:
+        """True when the Origin header is absent or equals this server's
+        own origin (review finding H1) — the CSRF gate for POST.
+
+        Browsers attach Origin to every cross-origin request AND to every
+        same-origin POST, so a foreign Origin means another site's script
+        initiated the request.  That matters because POST /api/config can
+        be sent as a CORS "simple request" (Content-Type: text/plain),
+        which needs no preflight — without this check any page the user
+        visits could re-point root_dir.  Non-browser clients (curl,
+        scripts) send no Origin and pass: they are the operator.
+        """
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True
+        return origin == "http://" + (self.headers.get("Host") or "").strip()
+
     # -- routing ------------------------------------------------------------
 
     def do_GET(self):
@@ -616,6 +672,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         """Dispatch one POST request (only /api/config is implemented)."""
         try:
+            if not self._host_is_local() or not self._origin_is_own():
+                # H1 gate: a rebound hostname or a foreign Origin means
+                # this request was crafted by another site's script.  The
+                # body may still be in flight, so the connection must not
+                # be reused (same rule as the 404 path below).
+                self.close_connection = True
+                self.send_error_json(403, "forbidden")
+                return
             parsed = urlparse(self.path)
             if parsed.path == "/api/config":
                 self.api_config_post()
@@ -638,6 +702,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def route_get(self):
         """Route one GET request to the matching endpoint by URL path."""
+        if not self._host_is_local():
+            # H1 gate: a Host header that is not an IP literal / localhost
+            # means the request arrived via a DNS-rebound hostname — the
+            # browser was pointed here by another site's script.
+            self.send_error_json(403, "forbidden")
+            return
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         path = (query.get("path") or [""])[0]
@@ -825,6 +895,8 @@ class Handler(BaseHTTPRequestHandler):
                 with os.scandir(full) as scandir_iter:
                     for entry in scandir_iter:
                         try:
+                            if entry.is_junction():
+                                continue   # H2: not a real subtree (scan.py)
                             if entry.is_dir(follow_symlinks=False):
                                 kind = "dir"
                             elif entry.is_file(follow_symlinks=False):

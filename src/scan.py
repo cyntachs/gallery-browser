@@ -135,6 +135,15 @@ def _scan_dir_listing(dir_path: str, root: str) -> tuple:
     with dir_items:
         for dirent in dir_items:
             try:
+                if dirent.is_junction():
+                    # H2: reparse points are not real subtrees — a junction
+                    # pointing at an ancestor re-enters the walk forever,
+                    # and junctions are ubiquitous in Windows user profiles
+                    # (their contents would otherwise be indexed twice).
+                    # Dir symlinks need no check here: with
+                    # follow_symlinks=False they are neither dirs nor
+                    # files, so the branches below already skip them.
+                    continue
                 if dirent.is_dir(follow_symlinks=False):
                     dir_stats = dirent.stat(follow_symlinks=False)
                     subdirs.append((dirent.path, int(dir_stats.st_mtime_ns)))

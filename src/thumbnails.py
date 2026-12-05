@@ -79,11 +79,16 @@ def generate_thumb(full_path: str, size: int, mtime: float,
     with _get_lock_for(thumb_path):
         if is_nonempty_file(thumb_path):
             return thumb_path
-        if os.path.exists(thumb_path):
-            try:
-                os.remove(thumb_path)
-            except OSError:
-                pass
+        # H3: encode into a side file and os.replace() it into place.  A
+        # reader can then only ever see the old complete thumb or the new
+        # complete one — never a half-written JPEG — and a crash mid-encode
+        # leaves a .part artefact that is never served.  (Writing straight
+        # to thumb_path let a killed ffmpeg poison the content-independent
+        # cache key with a truncated file forever.)  A leftover zero-byte
+        # thumb_path is simply replaced below.  The ".part" suffix hides the
+        # ".jpg" extension, so the ffmpeg commands below name the muxer
+        # explicitly ("-f", "image2") — exactly as preview.py does.
+        part_path = thumb_path + ".part"
         # Bounded concurrency for the expensive probe+encode (perf H4) —
         # see _GENERATE_SEM.
         with _GENERATE_SEM:
@@ -112,12 +117,12 @@ def generate_thumb(full_path: str, size: int, mtime: float,
             if kind == "video":
                 # seek before -i for a fast poster frame (perf H3)
                 cmd = ([FFMPEG, "-y", "-ss", seek, "-i", full_path]
-                       + extra_args + ["-frames:v", "1", "-q:v", "7",
-                                      thumb_path])
+                       + extra_args + ["-frames:v", "1", "-q:v", "7", "-f", "image2",
+                                      part_path])
             else:
                 cmd = ([FFMPEG, "-y", "-i", full_path]
-                       + extra_args + ["-frames:v", "1", "-q:v", "7",
-                                      thumb_path])
+                       + extra_args + ["-frames:v", "1", "-q:v", "7", "-f", "image2",
+                                      part_path])
 
             try:
                 _run(cmd, timeout=20)
@@ -126,13 +131,18 @@ def generate_thumb(full_path: str, size: int, mtime: float,
         # Accept the result only if it exists and has a sane size — a
         # truncated/oversized artefact is worse than no thumbnail.
         try:
-            thumb_stats = os.stat(thumb_path)
+            part_stats = os.stat(part_path)
         except OSError:
-            thumb_stats = None
-        if thumb_stats is not None and 0 < thumb_stats.st_size < MAX_THUMB_BYTES:
-            return thumb_path
+            part_stats = None
+        if part_stats is not None and 0 < part_stats.st_size < MAX_THUMB_BYTES:
+            try:
+                os.replace(part_path, thumb_path)
+                return thumb_path
+            except OSError:
+                pass      # destination busy (e.g. a reader holding it on
+                          # Windows): next request regenerates cleanly
         try:
-            os.remove(thumb_path)
+            os.remove(part_path)
         except OSError:
             pass
         return None
