@@ -224,6 +224,7 @@ __marimo__/
 
 
 # project ignores
+node_modules/
 config.json
 cache/
 debug_run.cmd
