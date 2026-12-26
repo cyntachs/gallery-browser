@@ -53,9 +53,11 @@ _thumb_lock_pool: list = [threading.Lock() for _ in range(_LOCK_POOL_SIZE)]
 # queued behind them on the browser's connection pool. The semaphore bounds
 # generation to 2 x the CPU count regardless of how many tabs are open;
 # the requests that can't run yet simply wait on an idle handler thread.
+# Public: durations.py probes video lengths under the SAME cap, so the
+# total ffmpeg/ffprobe concurrency stays bounded process-wide.
 # No deadlock: locks are only ever taken in the order
 # per-output lock -> this semaphore.
-_GENERATE_SEM: threading.BoundedSemaphore = threading.BoundedSemaphore(
+GENERATE_SEM: threading.BoundedSemaphore = threading.BoundedSemaphore(
     max(2, 2 * (os.cpu_count() or 2)))
 
 
@@ -90,8 +92,8 @@ def generate_thumb(full_path: str, size: int, mtime: float,
         # explicitly ("-f", "image2") — exactly as preview.py does.
         part_path = thumb_path + ".part"
         # Bounded concurrency for the expensive probe+encode (perf H4) —
-        # see _GENERATE_SEM.
-        with _GENERATE_SEM:
+        # see GENERATE_SEM.
+        with GENERATE_SEM:
             # compute an explicit scale (avoids filtergraph comma-escaping
             # issues); one probe yields BOTH the dimensions and the
             # poster-frame seek point for videos (perf H2)
@@ -204,6 +206,42 @@ def probe_dimensions(path: str) -> Optional[tuple]:
     except Exception:
         pass
     return None
+
+
+def probe_duration(path: str) -> Optional[float]:
+    """Duration in seconds of `path`'s media, or None when it can't be read.
+
+    Container-level (format) duration first — what players report — with a
+    fallback to the first stream that carries one.  Never raises: any
+    ffprobe failure degrades to None (convention 10)."""
+    if not FFPROBE:
+        return None
+    try:
+        probe_result = subprocess.run(
+            [FFPROBE, "-v", "error",
+             "-show_entries", "format=duration:stream=duration",
+             "-of", "json", path],
+            stdout=subprocess.PIPE, timeout=10, check=False)
+        data = json.loads(probe_result.stdout.decode())
+    except Exception:
+        return None
+    duration = _positive_float((data.get("format") or {}).get("duration"))
+    if duration is None:
+        for stream in (data.get("streams") or []):
+            duration = _positive_float(stream.get("duration"))
+            if duration is not None:
+                break
+    return duration
+
+
+def _positive_float(value) -> Optional[float]:
+    """float(value) when it is a usable positive number, else None —
+    ffprobe emits "N/A" for containers/streams without a duration."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
 
 
 def _probe_video(path: str) -> Optional[tuple]:

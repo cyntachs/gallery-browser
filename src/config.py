@@ -33,6 +33,7 @@ CONFIG_PATH: str = os.path.join(BASE_DIR, "config.json")
 CACHE_DIR: str = os.path.join(BASE_DIR, "cache")
 THUMB_DIR: str = os.path.join(CACHE_DIR, "thumbs")
 SCAN_CACHE_PATH: str = os.path.join(CACHE_DIR, "scan.json")
+DURATIONS_DB_PATH: str = os.path.join(CACHE_DIR, "durations.db")
 WEBUI_DIR: str = os.path.join(SRC_DIR, "webui")
 
 # file extensions counted as media (lower-case, dot included)

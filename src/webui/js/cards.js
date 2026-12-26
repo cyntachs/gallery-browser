@@ -42,8 +42,9 @@
  *   image   lazy thumbnail at TILE_WIDTH (falls back to the original file
  *           if the thumbnail 404s)
  *   video   placeholder ▶ + optional poster frame at TILE_WIDTH (404s
- *           silently when the server has no ffmpeg) + live hover preview
- *           (media.js)
+ *           silently when the server has no ffmpeg) + a duration pill
+ *           (bottom-right, plain ▶ until the length is known — see the
+ *           duration-fetch section below) + live hover preview (media.js)
  *   other   plain file icon (these only ever appear in the lightbox)
  *
  * First-viewport images get fetchpriority="high" (perf C5) so the initial
@@ -51,7 +52,8 @@
  * ========================================================================== */
 
 import { qs, state, fileUrl, thumbUrl, previewUrl,
-         fmtSize, fmtDate, visible, updateStatus,
+         fmtSize, fmtDate, fmtDuration, videoDuration, setDuration,
+         visible, updateStatus, api,
          entryNameL, invalidateVisible } from "./core.js";
 import { startHoverVideo, stopHoverVideo, stopAllVideos } from "./media.js";
 
@@ -126,6 +128,19 @@ const TILE_WIDTH = 480;
  * compete for the browser's 6 connections per origin. */
 const HIGH_PRIORITY_COUNT = 12;
 
+/* The tooltip line for an entry: "folder" for dirs, else size + created,
+ * plus the length for videos once it is known (refreshed in place by
+ * applyDurations() when a batch fetch resolves it). */
+function cardMeta(entry){
+  if(entry.kind === "dir") return "folder";
+  let meta = fmtSize(entry.size) + "  •  created " + fmtDate(entry.ctime || entry.mtime);
+  if(entry.kind === "video"){
+    const dur = videoDuration(entry);
+    if(dur !== null) meta += "  •  length " + fmtDuration(dur);
+  }
+  return meta;
+}
+
 /* Build one <figure> card for entry `entry` (contents per kind are described
  * in the module header). The click is delegated to the registered action,
  * so this module never needs to know who implements navigation. */
@@ -134,9 +149,7 @@ export function makeCard(entry){
   card.className =
     "group block cursor-pointer overflow-hidden rounded-xl border border-line bg-panel"
     + " transition-all duration-150 hover:-translate-y-0.5 hover:border-[#3a4553]";
-  const meta = entry.kind === "dir" ? "folder"
-    : fmtSize(entry.size) + "  •  created " + fmtDate(entry.ctime || entry.mtime);
-  card.title = entry.name + "  —  " + meta;
+  card.title = entry.name + "  —  " + cardMeta(entry);
 
   const thumb = document.createElement("div");
   thumb.className =
@@ -165,8 +178,19 @@ export function makeCard(entry){
       previewImgEl.loading = "lazy"; previewImgEl.decoding = "async"; previewImgEl.alt = "";
       previewImgEl.src = previewUrl(entry.rel);
       previewImgEl.onload = () => {
+        // Undo the hide onerror applied to a 503'd first request: without
+        // this, a preview that failed once (composite still generating) and
+        // succeeded on a reprimedPreviews()/reprimeReady() retry would load
+        // into a display:none <img> — the wrapper fades in around nothing
+        // and the tile keeps its folder icon forever (polling has stopped by
+        // then, so nothing ever recovers it). No-op for tiles whose first
+        // request succeeded.
+        previewImgEl.classList.remove("hidden");
         previewWrapEl.classList.add("opacity-100");   // fade the composite in
         badge.classList.remove("opacity-0", "animate-fpvpulse");
+        // onerror had swapped the glyph to ⏳; put the folder chip back so a
+        // retry that succeeds looks exactly like a first-try success
+        badge.textContent = "📁";
       };
       previewImgEl.onerror = () => {            // still generating (503):
         if(previewWrapEl.dataset.fpfailed === "1") return;  // settled as failed — stay put
@@ -199,11 +223,16 @@ export function makeCard(entry){
     img.src = thumbUrl(entry.rel, TILE_WIDTH);
     img.onerror = () => img.remove();
     thumb.appendChild(img);
+    // duration pill (bottom-right): the video's length once known
+    // ("3:45" / "1:02:03"), the plain ▶ glyph until then. Auto-width —
+    // the fixed square would clip longer durations.
     const badge = document.createElement("div");
     badge.className = "pointer-events-none absolute bottom-2 right-2"
-    + " flex h-7 w-7 items-center justify-center rounded-full bg-black/55"
-    + " text-xs text-white";
-    badge.textContent = "▶";
+    + " flex h-7 items-center justify-center rounded-full bg-black/55"
+    + " px-2 text-xs text-white";
+    badge.setAttribute("data-durbadge", "");   // hook for applyDurations()
+    const dur = videoDuration(entry);
+    badge.textContent = dur !== null ? fmtDuration(dur) : "▶";
     thumb.appendChild(badge);
     // live preview on hover (media.js stops it on mouseout)
     thumb.addEventListener("mouseenter", () => startHoverVideo(thumb, entry));
@@ -222,6 +251,88 @@ export function makeCard(entry){
   return card;
 }
 
+/* ---------------- video duration fetch ----------------
+ * The server embeds `dur` on entries whose length is already in its
+ * durations DB; the rest is probed on demand. After every render/append —
+ * and, while windowed, whenever scrolling brings new cards into view —
+ * the rendered videos the client doesn't know yet are posted to
+ * /api/durations (chunked to the server's batch cap, deduped against
+ * in-flight requests and against this load's unresolvable set). The
+ * answers fill the durations store (core.js) and the affected cards'
+ * pills + tooltips in place; while the grid is sorted by duration the
+ * store change invalidates the visible() memo, so one renderGrid
+ * re-sorts. Durations are decorative: a failed batch never breaks the
+ * grid — the pills simply keep their ▶. */
+const DUR_BATCH = 200;              // ≤ the server's per-request cap
+const durInFlight = new Set();      // rels a POST is currently resolving
+const durFailed = new Set();        // rels unresolved this load (no retry storm)
+
+/* Queue the durations of `entries`' videos: skip known lengths, in-flight
+ * rels and this load's unresolvable set; post the rest in batches. */
+function queueDurationFetch(entries){
+  const want = [];
+  for(const entry of entries){
+    if(entry.kind !== "video") continue;
+    if(videoDuration(entry) !== null) continue;
+    if(durInFlight.has(entry.rel) || durFailed.has(entry.rel)) continue;
+    want.push(entry.rel);
+    durInFlight.add(entry.rel);
+  }
+  for(let i = 0; i < want.length; i += DUR_BATCH){
+    postDurations(want.slice(i, i + DUR_BATCH));
+  }
+}
+
+/* One batch POST: record every resolved length, mark the unresolved ones
+ * (probe failed / no ffprobe / network error) so scrolling doesn't re-post
+ * them on every frame, then push the new lengths into the UI. */
+async function postDurations(rels){
+  let found = null;
+  try{
+    const response = await api("/api/durations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items: rels }),
+    });
+    found = (response && response.durations) || {};
+  }catch(err){
+    // network/server failure — treated like "unresolvable" for this load
+  }
+  let changed = false;
+  for(const rel of rels){
+    const seconds = found ? found[rel] : undefined;
+    if(typeof seconds === "number" && seconds > 0){
+      setDuration(rel, seconds);
+      changed = true;
+    } else {
+      durFailed.add(rel);
+    }
+  }
+  for(const rel of rels) durInFlight.delete(rel);
+  if(changed) applyDurations();
+}
+
+/* Push freshly resolved lengths into the UI: every registered video
+ * card's pill + tooltip (the cardMap walk is DOM-independent, so parked
+ * off-DOM cards settle too), then — only when the grid is sorted by
+ * duration — one re-sorting render (setDuration already bumped the
+ * durVersion carried by the visible() memo key). */
+function applyDurations(){
+  let resorted = false;
+  for(const entry of state.entries){
+    const dur = videoDuration(entry);
+    if(dur === null) continue;
+    const cardEl = cardMap.get(entry.rel);
+    if(!cardEl) continue;
+    const badge = cardEl.querySelector("[data-durbadge]");
+    const text = fmtDuration(dur);
+    if(badge && badge.textContent !== text) badge.textContent = text;
+    cardEl.title = entry.name + "  —  " + cardMeta(entry);
+    if(state.sort === "duration") resorted = true;
+  }
+  if(resorted) renderGrid();
+}
+
 /* ---------------- grid rendering ---------------- */
 
 /* Clear the grid and refresh the status line. browse.js calls this at the
@@ -232,6 +343,7 @@ export function resetGrid(){
   exitVirtual();                // drop spacers + the pinned row height
   grid.innerHTML = "";
   cardMap.clear();
+  durFailed.clear();            // a fresh load retries unresolved lengths
   updateStatus();
 }
 
@@ -269,8 +381,10 @@ export function renderGrid(){
   grid.appendChild(frag);
   if(list.length >= VIRTUALIZE_MIN){
     // large list: keep only the rows near the viewport in the DOM
-    if(enterVirtual(list)) renderWindow(list);
-    // measurement failed → the full render above stays, un-windowed
+    if(enterVirtual(list)) renderWindow(list);   // queues the window's durations
+    // measurement failed → the full render above stays, un-windowed:
+    // every card is on screen, so queue them all
+    else queueDurationFetch(list);
   } else {
     exitVirtual();
     // fetchpriority="high" for the first ~dozen images (perf C5)
@@ -281,6 +395,7 @@ export function renderGrid(){
       const imgEl = child.querySelector("img");
       if(imgEl){ imgEl.setAttribute("fetchpriority", "high"); highCount++; }
     }
+    queueDurationFetch(list);
   }
   updateStatus();
 }
@@ -431,6 +546,11 @@ function renderWindow(list){
   } else {
     v.bottom.remove();
   }
+
+  // the cards just placed are the ones the user can see: queue their
+  // durations (scrolling deeper fetches the next window's — dedupe makes
+  // the per-scroll call cheap)
+  queueDurationFetch(list.slice(startIdx, endIdx));
 }
 
 /* Re-window on scroll (rAF-throttled) and on resize (debounced — the
@@ -494,6 +614,10 @@ export function appendEntries(newOnes){
         const imgEl = child.querySelector("img");
         if(imgEl){ imgEl.setAttribute("fetchpriority", "high"); highCount++; }
       }
+      // the new cards are on screen: queue their durations (the windowed
+      // branch above queues via renderWindow instead — new pages sit at
+      // the bottom, outside the current window, until scrolled to)
+      queueDurationFetch(fresh);
     }
   }
   updateStatus();

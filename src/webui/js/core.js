@@ -8,7 +8,7 @@
  * Holds everything used by more than one of the other modules:
  *   - shared DOM refs and the page constant
  *   - the single app state object, server info, and synced UI settings
- *   - URL builders, the fetch wrapper, formatters
+ *   - URL builders, the fetch wrapper, formatters, the video-duration store
  *   - the client-side filter/sort helpers (visible() is memoized)
  *   - the status bar (updateStatus) and the "previews generating" counter
  *
@@ -43,7 +43,7 @@ export const PAGE = 300;
  *   entries  entries loaded so far (folders + media, or gallery pages)
  *   total    total gallery entries (server-side count)
  *   filter   search box contents ("" = filter off)
- *   sort     sort key: name | ctime | size | kind
+ *   sort     sort key: name | ctime | size | kind | duration
  *   direction sort direction: 1 ascending, -1 descending
  *   kind     gallery kind filter: all | image | video
  *   loading  loadMore() in-flight guard (gallery mode)
@@ -130,13 +130,63 @@ export function fmtDate(timestamp){
   return new Date(timestamp * 1000).toLocaleString([], {dateStyle:"medium", timeStyle:"short"});
 }
 
+/* Video length from seconds: "m:ss", or "h:mm:ss" for an hour or more. */
+export function fmtDuration(seconds){
+  const total = Math.max(0, Math.round(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const mm = String(minutes).padStart(hours ? 2 : 1, "0");
+  const ss = String(secs).padStart(2, "0");
+  return (hours ? hours + ":" : "") + mm + ":" + ss;
+}
+
+/* ---------------- video durations ----------------
+ * Video lengths live in a small client-side store (rel → seconds) filled
+ * from two sources: the `dur` field the server embeds on entries whose
+ * length is already in its durations DB, and POST /api/durations —
+ * cards.js batch-fetches the videos of the cards it renders and records
+ * the answers here. durVersion counts store changes; the visible() memo
+ * key carries it, so a length that arrives after the first render
+ * invalidates the memo and a duration-sorted grid re-renders in order. */
+export const durations = new Map();
+let durVersion = 0;
+
+/* Record one resolved length (seconds); bumps the memo version. */
+export function setDuration(rel, seconds){
+  if(durations.get(rel) === seconds) return;
+  durations.set(rel, seconds);
+  durVersion++;
+}
+
+/* The length in seconds to show for an entry, or null when nothing knows
+ * it yet: the store (live updates from the batch fetch) wins over the
+ * server-embedded `dur` (which is a snapshot from fetch time). Only
+ * videos have a duration; a non-positive value counts as unknown. */
+export function videoDuration(entry){
+  if(!entry || entry.kind !== "video") return null;
+  const seconds = durations.has(entry.rel) ? durations.get(entry.rel) : entry.dur;
+  return typeof seconds === "number" && seconds > 0 ? seconds : null;
+}
+
+/* Sort value for "duration": the length in seconds, -1 for everything
+ * without a known one (images, folders, unprobed/failed videos) so those
+ * cluster together and flip with the direction — the same rule the
+ * server's sort_gallery() applies. */
+function durSortValue(entry){
+  const seconds = videoDuration(entry);
+  return seconds === null ? -1 : seconds;
+}
+
 /* ---------------- filter / sort helpers ----------------
  *
  * cmpEntries(entryA, entryB, sortKey, direction)
  *   Compare two entries by the selected sort key: "name" (case-insensitive),
  *   "size" (folders treated as -1 so they sort first), "kind" (type then
- *   name), otherwise creation date (falling back to mtime). Ties fall back
- *   to name so the order is deterministic; `direction` flips the result.
+ *   name), "duration" (video length; everything without a known length
+ *   clusters at -1 and flips with the direction), otherwise creation date
+ *   (falling back to mtime). Ties fall back to name so the order is
+ *   deterministic; `direction` flips the result.
  *
  * visible()
  *   The entries to render right now: state.entries with the search filter
@@ -149,6 +199,7 @@ export function cmpEntries(entryA, entryB, sortKey, direction){
   if(sortKey === "name") result = entryA.name.localeCompare(entryB.name, undefined, {sensitivity:"base"});
   else if(sortKey === "size") result = (entryA.kind==="dir"?-1:entryA.size) - (entryB.kind==="dir"?-1:entryB.size);
   else if(sortKey === "kind") result = (entryA.kind+entryA.name).localeCompare(entryB.kind+entryB.name);
+  else if(sortKey === "duration") result = durSortValue(entryA) - durSortValue(entryB);
   else result = (entryA.ctime||entryA.mtime) - (entryB.ctime||entryB.mtime);
   if(result === 0) result = entryA.name.localeCompare(entryB.name);
   return result * direction;
@@ -164,15 +215,18 @@ export function entryNameL(entry){
 }
 /* visible() is called on every grid re-render AND on every card click
  * (the lightbox's list), so the result is memoized: valid while the
- * entries array (identity), the filter and the sort key/direction/mode
- * are unchanged. Every code path that changes the entry list REASSIGNS
- * state.entries (load, appendEntries — nothing mutates it in place), so
- * identity is a safe key. This keeps repeated renders (debounced filter
+ * entries array (identity), the filter, the sort key/direction/mode and
+ * the duration-store version are unchanged. Every code path that changes
+ * the entry list REASSIGNS state.entries (load, appendEntries — nothing
+ * mutates it in place), so identity is a safe key; durVersion covers the
+ * one input that changes without touching the array (a batch fetch
+ * resolving lengths). This keeps repeated renders (debounced filter
  * keystrokes, the preview-warm-up re-render, clicks) from paying the
  * O(n log n) localeCompare sort again. */
 let memoEntries = null, memoKey = "\u0000", memoList = null;
 export function visible(){
-  const key = state.filter + "|" + state.sort + "|" + state.direction + "|" + state.mode;
+  const key = state.filter + "|" + state.sort + "|" + state.direction + "|"
+    + state.mode + "|" + durVersion;
   if(memoEntries === state.entries && memoKey === key) return memoList;
   const filterLower = state.filter.toLowerCase();
   let list = state.entries;

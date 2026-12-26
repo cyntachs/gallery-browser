@@ -68,6 +68,8 @@ from .config import (
     classify_kind,
 )
 from .ctime import creation_time
+from .durations import (cancel_warm, ensure_durations, full_path, get_many,
+                        start_warm)
 from .log import log_error
 
 
@@ -332,6 +334,19 @@ def get_gallery(root: str, filter_text: str = "", offset: int = 0,
         if kind in ("image", "video"):
             filtered = [entry for entry in filtered
                         if entry.get("kind") == kind]
+        if sort == "duration":
+            # Lengths live in the side cache (durations.db), not in the scan
+            # entries: resolve the filtered video set first (DB hit, or a
+            # probe — the background warmer has usually filled it by then),
+            # then sort enriched COPIES so the shared scan state stays
+            # untouched.  Videos without a resolvable length keep no "dur"
+            # key and sort as -1 (clustered, direction-flipped).
+            dur_map = ensure_durations(
+                [(entry["rel"], full_path(root, entry["rel"]), entry["mtime"])
+                 for entry in filtered if entry.get("kind") == "video"])
+            filtered = [{**entry, "dur": dur_map[entry["rel"]]}
+                        if entry["rel"] in dur_map else entry
+                        for entry in filtered]
         ordered = sort_gallery(filtered, sort, direction)
         with _sort_cache_lock:
             while len(_sort_cache) >= _SORT_CACHE_MAX:
@@ -345,8 +360,22 @@ def get_gallery(root: str, filter_text: str = "", offset: int = 0,
     offset = max(0, min(int(offset), total))
     limit = max(1, min(int(limit), 2000))
     page = ordered[offset:offset + limit]
-    # name_l is internal bookkeeping — keep it out of the wire format
-    return [{k: v for k, v in entry.items() if k != "name_l"} for entry in page], total
+    # dur rides along from the side cache for the video cards — cache hits
+    # only, never a probe in this hot path (the client batch-fetches the
+    # rest via POST /api/durations).  sort=duration pages are already
+    # enriched above.  name_l stays internal bookkeeping.
+    known_dur = get_many([(entry["rel"], entry["mtime"]) for entry in page
+                          if entry.get("kind") == "video"
+                          and "dur" not in entry])
+    wire_page = []
+    for entry in page:
+        item = {k: v for k, v in entry.items() if k != "name_l"}
+        if "dur" not in item:
+            dur = known_dur.get(entry["rel"])
+            if dur is not None:
+                item["dur"] = dur
+        wire_page.append(item)
+    return wire_page, total
 
 
 def clear_scan_cache() -> None:
@@ -359,6 +388,7 @@ def clear_scan_cache() -> None:
     with _mem_lock:
         _mem = None
     _clear_sort_cache()
+    cancel_warm()          # a duration pass for the old root must not outlive it
     try:
         os.remove(SCAN_CACHE_PATH)
     except OSError:
@@ -369,8 +399,11 @@ def clear_scan_cache() -> None:
 def sort_gallery(entries: list, sort_key: str, direction: int) -> list:
     """Sort the (cached) gallery list without mutating it.
 
-    `sort_key` is name | size | ctime | kind; `direction` is 1 (ascending)
-    or -1 (descending)."""
+    `sort_key` is name | size | ctime | kind | duration; `direction` is 1
+    (ascending) or -1 (descending).  "duration" sorts videos by their
+    length in seconds; entries without a known length (images, probe
+    failures) cluster at -1 and flip with the direction — the same rule
+    the client applies in cmpEntries()."""
     if sort_key == "size":
         entries = sorted(entries,
                          key=lambda entry: (entry.get("size") or 0, entry["name_l"]))
@@ -380,6 +413,9 @@ def sort_gallery(entries: list, sort_key: str, direction: int) -> list:
     elif sort_key == "kind":
         entries = sorted(entries,
                          key=lambda entry: (entry.get("kind") or "", entry["name_l"]))
+    elif sort_key == "duration":
+        entries = sorted(entries,
+                         key=lambda entry: (entry.get("dur") or -1, entry["name_l"]))
     else:  # name
         entries = sorted(entries, key=lambda entry: entry["name_l"])
     if direction < 0:
@@ -564,8 +600,10 @@ def _rescan_worker(root: str) -> None:
             _mem = {"root": root, "t": t, "entries": flat,
                     "direct": direct, "dirs": dirs,
                     "mtime": get_cache_file_mtime(), "_gen": _gen}
+            scan_gen = _gen
         _clear_sort_cache()
         _schedule_disk_write()
+        start_warm(root, flat, scan_gen)   # fill the duration DB in the background
     except Exception as exc:
         log_error("[SCAN] background rescan failed: %r" % (exc,))
     finally:
@@ -625,12 +663,18 @@ def _load_entries(root: str, now: float, ttl: float) -> tuple:
             gen = _gen
         _clear_sort_cache()
         _schedule_disk_write()
+        start_warm(root, entries, gen)
         return entries, gen
 
     with _mem_lock:
         _mem = disk
     _clear_sort_cache()
     if now - disk["t"] < ttl:
+        # A restart with a warm scan cache never re-scans — kick the
+        # background duration pass off here instead, so the DB keeps
+        # filling after a restart too (the stale branch refreshes via
+        # _rescan_async, whose worker warms the new state itself).
+        start_warm(root, disk["entries"], disk["_gen"])
         return disk["entries"], disk["_gen"]
     _rescan_async(root)                # stale on-disk cache: serve + refresh
     return disk["entries"], disk["_gen"]

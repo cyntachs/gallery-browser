@@ -16,6 +16,7 @@ Endpoints
   POST /api/config        change root_dir and/or user settings
   GET  /api/browse        one folder's entries (dirs + media)
   GET  /api/gallery       a page of the full media set (server-side sorted)
+  POST /api/durations     video lengths for a batch of rel paths (probe-on-demand)
   GET  /thumb             generated or pass-through thumbnail
   GET  /preview           one composite folder-preview image (browse tiles)
   GET  /api/preview-status  generation status of a folder's child previews
@@ -55,6 +56,7 @@ from .config import (
     set_root,
 )
 from .ctime import creation_time
+from .durations import BATCH_MAX, ensure_durations, get_many
 from .log import log_error, log_warn
 from .preview import COMP_DIR, composite_exists, get_composite_path, generate_composite
 from .scan import clear_scan_cache, get_gallery
@@ -507,8 +509,8 @@ class Handler(BaseHTTPRequestHandler):
 
     Methods (routing): do_GET, do_POST, route_get
     Methods (endpoints): api_webui, api_config_get, api_config_post,
-    api_browse, api_gallery, api_thumb, api_preview, api_preview_status,
-    api_file
+    api_durations, api_browse, api_gallery, api_thumb, api_preview,
+    api_preview_status, api_file
     Methods (helpers): send_response_body, send_error_json,
     read_json_body, serve_file
     """
@@ -670,7 +672,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def do_POST(self):
-        """Dispatch one POST request (only /api/config is implemented)."""
+        """Dispatch one POST request (/api/config, /api/durations)."""
         try:
             if not self._host_is_local() or not self._origin_is_own():
                 # H1 gate: a rebound hostname or a foreign Origin means
@@ -683,6 +685,9 @@ class Handler(BaseHTTPRequestHandler):
             parsed = urlparse(self.path)
             if parsed.path == "/api/config":
                 self.api_config_post()
+                return
+            if parsed.path == "/api/durations":
+                self.api_durations()
                 return
             # The request body (if any) is left unread, so the connection
             # must not be reused: the leftover bytes would be parsed as the
@@ -869,6 +874,44 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response_body(200, {"ok": True, "root_dir": config["root_dir"],
                          "settings": config["settings"]})
 
+    def api_durations(self):
+        """Video lengths for a batch of files the client is about to show.
+
+        The client posts the rel paths of the videos on the cards it
+        renders; fresh rows in the durations DB answer instantly, missing
+        or stale ones are probed (in parallel, under the shared ffmpeg
+        semaphore) and checkpointed to cache/durations.db.  Every rel goes
+        through the same safe_resolve escape-hatch check as the file
+        endpoints, and the mtime is re-stat'ed server-side so a client
+        cannot poison the cache with a wrong stamp.  The batch is capped
+        (durations.BATCH_MAX) so one request cannot monopolise ffprobe."""
+        data = self.read_json_body()
+        if data is None:
+            self.send_error_json(400, "invalid JSON")
+            return
+        if not isinstance(data, dict):
+            self.send_error_json(400, "body must be a JSON object")
+            return
+        items = data.get("items")
+        if not isinstance(items, list):
+            self.send_error_json(400, "items must be a list of rel paths")
+            return
+        pairs = []
+        seen = set()
+        for rel in items[:BATCH_MAX]:
+            if not isinstance(rel, str) or not rel or rel in seen:
+                continue
+            seen.add(rel)
+            full, rel_clean = safe_resolve(rel)
+            if full is None or not os.path.isfile(full):
+                continue        # outside root / vanished — simply unknown
+            try:
+                file_stats = os.stat(full)
+            except OSError:
+                continue
+            pairs.append((rel_clean, full, int(file_stats.st_mtime)))
+        self.send_response_body(200, {"durations": ensure_durations(pairs)})
+
     def api_browse(self, rel, preview=True):
         """One folder's entries (dirs + media), with optional per-directory
         preview lists (perf M4: cached per folder mtime)."""
@@ -940,6 +983,18 @@ class Handler(BaseHTTPRequestHandler):
         parent = None
         if rel_clean:
             parent = os.path.dirname(rel_clean) or ""
+        # dur rides along from the durations DB (cache hits only — this hot
+        # path never probes; the client batch-fetches the rest via
+        # POST /api/durations).  Enriched at RESPONSE time, not stored in
+        # _browse_cache, so a length that landed since the folder was
+        # cached still shows without a folder-mtime change.  Copies only —
+        # the cached list object is never mutated.
+        known_dur = get_many([(entry["rel"], entry["mtime"])
+                              for entry in entries if entry["kind"] == "video"])
+        if known_dur:
+            entries = [dict(entry, dur=known_dur[entry["rel"]])
+                       if entry["rel"] in known_dur else entry
+                       for entry in entries]
         self.send_response_body(200, {"path": rel_clean, "parent": parent,
                          "entries": entries})
 
