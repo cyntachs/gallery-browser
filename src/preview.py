@@ -91,6 +91,12 @@ def generate_composite(folder: str, items: list, root: str,
         # Build into a temp path, then atomically rename into place.  The
         # file is only ever visible to readers in its complete form.
         part_path = out_path + ".part"
+        # COMP_DIR is created once per process (_ensure_comp_dir); if it was
+        # removed out-of-band (cache cleanup, manual deletion) ffmpeg cannot
+        # create its .part output inside a missing directory.  Recreate it
+        # here — cold path only, so the extra syscall is irrelevant — and
+        # generation self-heals instead of failing until restart.
+        os.makedirs(COMP_DIR, exist_ok=True)
         if os.path.exists(part_path):
             try:
                 os.remove(part_path)
@@ -146,7 +152,11 @@ def generate_composite(folder: str, items: list, root: str,
             # explicit output format: the ".part" suffix hides the ".jpg"
             # extension, and ffmpeg can't guess the muxer from ".part"
             # alone (it aborts with "Unable to choose an output format").
-            "-f", "image2", part_path]
+            # "-update 1" pins single-image write semantics: without it the
+            # image2 muxer warns "Use a pattern such as %03d ... to write a
+            # single image" on every ".part" output before falling back to
+            # single-image mode.
+            "-f", "image2", "-update", "1", part_path]
         try:
             _run(cmd, timeout=30)
         except Exception:

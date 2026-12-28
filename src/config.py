@@ -205,7 +205,7 @@ def is_nonempty_file(path: str) -> bool:
 
 def ensure_cache_dirs() -> None:
     """Create cache/ and cache/thumbs/ (no-op when they already exist)."""
-    # THUMB_DIR lives inside CACHE_DIR, so creating it creates both.
+    # THUMB_DIR lives inside CACHE_DIR, so creating it creates CACHE_DIR too.
     os.makedirs(THUMB_DIR, exist_ok=True)
 
 

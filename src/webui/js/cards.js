@@ -35,23 +35,28 @@
  * grid rows/columns and two invisible spacers that hold the total scroll
  * height. Small lists render exactly as before.
  *
- * Card contents per kind:
+ * Card contents per kind (all generation happens in server-side background
+ * tasks — /thumb and /preview answer 503 while the warm pass still works,
+ * and each card swaps its temporary icon for the real image via a bounded
+ * retry; see requestThumb()):
  *   dir     folder icon + the composite preview image (/preview) that
  *           fades in once it loads; while the server is still generating
- *           it, a ⏳ badge pulses (animate-fpvpulse on the badge)
- *   image   lazy thumbnail at TILE_WIDTH (falls back to the original file
- *           if the thumbnail 404s)
- *   video   placeholder ▶ + optional poster frame at TILE_WIDTH (404s
- *           silently when the server has no ffmpeg) + a duration pill
- *           (bottom-right, plain ▶ until the length is known — see the
- *           duration-fetch section below) + live hover preview (media.js)
+ *           it, a pulsing ⏳ badge (animate-fpvpulse on the badge) shows;
+ *           terminal states (empty / failed) settle via the preview-status
+ *           poll (reprimeReady)
+ *   image   a subtle 🖼 glyph → thumbnail at the configured tile width
+ *   video   placeholder ▶ + optional poster frame at the configured tile
+ *           width (404s silently when the server has no ffmpeg) +
+ *           a duration pill (bottom-right, plain ▶ until the length is
+ *           known — see the duration-fetch section below) + live hover
+ *           preview (media.js)
  *   other   plain file icon (these only ever appear in the lightbox)
  *
  * First-viewport images get fetchpriority="high" (perf C5) so the initial
  * tiles fill before below-fold lazy tiles compete for connections.
  * ========================================================================== */
 
-import { qs, state, fileUrl, thumbUrl, previewUrl,
+import { qs, state, thumbUrl, previewUrl, info, settings,
          fmtSize, fmtDate, fmtDuration, videoDuration, setDuration,
          visible, updateStatus, api,
          entryNameL, invalidateVisible } from "./core.js";
@@ -114,19 +119,102 @@ function pruneForeignCards(){
 
 /* ---------------- card building ---------------- */
 
-/* Tile image width (perf H1): grid cards are ~190–250 CSS px, so the
- * client requests 480 px (2–2.5×, sharp on retina) from the server. The
- * server then downscales even *small* originals (for a tile the pixel
- * size, not the file size, is what matters) — before this, no caller
- * passed a width, so a 1.4 MB 4000×3000 JPEG was transferred and
- * client-decoded in full for a ~190 px tile. The lightbox keeps using
- * the full file via fileUrl(). */
-const TILE_WIDTH = 480;
+/* Tile image width: the server's configured thumb_width — the warm pass
+ * generates exactly that width, so card requests are cache hits (perf H1:
+ * grid cards are ~190–250 CSS px, and the configured width is sharp on
+ * retina).  For w= requests the server downscales even *small* originals
+ * (for a tile the pixel size, not the file size, is what matters).  The
+ * lightbox keeps using the full file via fileUrl(). */
+function tileWidth(){ return info.thumb_width || 480; }
 
 /* How many of the first ~dozen visible images get fetchpriority="high"
  * (perf C5): the initial viewport fills before below-fold lazy tiles
  * compete for the browser's 6 connections per origin. */
 const HIGH_PRIORITY_COUNT = 12;
+
+/* ---------------- thumbnail readiness (background generation) ----------
+ * /thumb and /preview never generate in the request thread anymore: a
+ * cache miss is a 503 and the scan-driven warm pass fills the cache in
+ * the background.  An <img> element cannot see the status code, so each
+ * media card asks with fetch() instead:
+ *   200 → assign the src (a cache hit: the server caches 200s for a year)
+ *         and run onReady() (fade the image in, drop the temporary glyph);
+ *   503 → retry with a bounded backoff (the warm pass lands the artifact
+ *         shortly); stops when the card leaves the DOM or the cap is hit;
+ *   404 → terminal (e.g. a video poster without ffmpeg) — keep the glyph.
+ * Folder tiles use the server's preview-status poll instead (browse.js). */
+const THUMB_RETRY_MS = 2000;     // first retry cadence while warming
+const THUMB_RETRY_CAP_MS = 8000; // backoff ceiling — the warm pass can run
+                                 // for minutes on a big library (single
+                                 // thread, images wave first), so the retry
+                                 // horizon must span it: ~9 min of attempts
+                                 // before the glyph simply stays.
+const THUMB_RETRY_MAX = 75;
+
+/* Registry of media cards, keyed by their <img> element:
+ *   thumbWanted — the card still wants its thumbnail to show once the warm
+ *                 pass lands it (removed on success, on 404, on give-up);
+ *   thumbActive — a retry chain is currently running for it.
+ * A chain parked off-DOM (windowed grid recycles cards) stops on its next
+ * tick but the card stays `wanted`; rearmPendingThumbs() restarts the chain
+ * when the card re-enters the DOM and the artifact may be ready by now —
+ * without it, scrolled-in cards kept their placeholder forever while the
+ * same files showed fine after a gallery-mode resetGrid() rebuilt them. */
+const thumbWanted = new WeakSet();
+const thumbActive = new WeakSet();
+
+function requestThumb(entry, imgEl, onReady, attempt = 0){
+  thumbActive.add(imgEl);
+  fetch(thumbUrl(entry.rel, tileWidth()))
+    .then(response => {
+      if(response.ok){
+        thumbActive.delete(imgEl);
+        thumbWanted.delete(imgEl);
+        imgEl.onload = onReady;
+        imgEl.src = thumbUrl(entry.rel, tileWidth());
+        return;
+      }
+      if(response.status === 404){   // terminal — keep the glyph
+        thumbActive.delete(imgEl);
+        thumbWanted.delete(imgEl);
+        return;
+      }
+      throw new Error("still warming");     // 503 (or anything else)
+    })
+    .catch(() => {
+      if(attempt >= THUMB_RETRY_MAX){
+        thumbActive.delete(imgEl);
+        thumbWanted.delete(imgEl);   // gave up for good — the glyph stays
+        return;
+      }
+      const cardEl = imgEl.closest("figure");
+      if(cardEl && !cardEl.isConnected){
+        // parked/recycled: stop the chain, keep `wanted` so re-entering
+        // the DOM re-arms it (see rearmPendingThumbs)
+        thumbActive.delete(imgEl);
+        return;
+      }
+      const delay = Math.min(THUMB_RETRY_MS * 1.25 ** attempt,
+                             THUMB_RETRY_CAP_MS);
+      setTimeout(() => requestThumb(entry, imgEl, onReady, attempt + 1),
+                 delay);
+    });
+}
+
+/* Restart the thumbnail chain for every `cardEls` card that just (re-)
+ * entered the DOM, still wants its thumbnail, has no live chain and has
+ * not loaded yet. Called by the render paths right after they insert
+ * cards, so both the scroll window and unfiltering recover parked cards. */
+function rearmPendingThumbs(cardEls){
+  for(const cardEl of cardEls){
+    const imgEl = cardEl.querySelector("img[data-prio]");
+    if(!imgEl) continue;
+    if(!thumbWanted.has(imgEl)) continue;
+    if(thumbActive.has(imgEl)) continue;
+    if(imgEl.complete && imgEl.naturalWidth > 0) continue;
+    if(typeof cardEl.__armThumb === "function") cardEl.__armThumb();
+  }
+}
 
 /* The tooltip line for an entry: "folder" for dirs, else size + created,
  * plus the length for videos once it is known (refreshed in place by
@@ -150,6 +238,8 @@ export function makeCard(entry){
     "group block cursor-pointer overflow-hidden rounded-xl border border-line bg-panel"
     + " transition-all duration-150 hover:-translate-y-0.5 hover:border-[#3a4553]";
   card.title = entry.name + "  —  " + cardMeta(entry);
+  card.__rel = entry.rel;     // visibility reporting (see visiblePreviewRels)
+  card.__kind = entry.kind;
 
   const thumb = document.createElement("div");
   thumb.className =
@@ -158,13 +248,15 @@ export function makeCard(entry){
 
   if(entry.kind === "dir"){
     // folder icon shows first; the composite preview fades in over it as
-    // soon as it has loaded. While the server is still generating it, the
-    // badge pulses (animate-fpvpulse) and the status bar carries a
-    // "previews generating" note, so a fresh start never looks frozen
+    // soon as it has loaded. While the warm pool is still generating
+    // (/preview answers 503), the badge pulses (animate-fpvpulse) and the
+    // status bar carries a "previews generating" note, so a fresh start
+    // never looks frozen. Terminal states (empty / failed folders) settle
+    // via the preview-status poll (reprimeReady).
     const folderIconEl = document.createElement("div");
     folderIconEl.className = "text-[42px] opacity-80"; folderIconEl.textContent = "🗀";
     thumb.appendChild(folderIconEl);
-    if(entry.preview && entry.preview.length){
+    if(settings.folder_preview){
       const previewWrapEl = document.createElement("div");
       previewWrapEl.className = "absolute inset-0 opacity-0 transition-opacity duration-300";
       previewWrapEl.setAttribute("data-fpv", "");   // hook for the preview-poll retry
@@ -176,6 +268,7 @@ export function makeCard(entry){
       badge.textContent = "📁";
       const previewImgEl = new Image();
       previewImgEl.loading = "lazy"; previewImgEl.decoding = "async"; previewImgEl.alt = "";
+      previewImgEl.setAttribute("data-prio", "");   // fetchpriority target (see above)
       previewImgEl.src = previewUrl(entry.rel);
       previewImgEl.onload = () => {
         // Undo the hide onerror applied to a 503'd first request: without
@@ -205,24 +298,49 @@ export function makeCard(entry){
       // is not caught by previewWrapEl's fade-in opacity
     }
   } else if(entry.kind === "image"){
+    // temporary icon: a subtle picture glyph shows while the warm pass is
+    // still generating the real thumbnail (/thumb answers 503); it is
+    // replaced by a fade-in as soon as the thumbnail loads.
+    const glyphEl = document.createElement("div");
+    glyphEl.className = "relative pointer-events-none text-[44px] opacity-[.45]";
+    glyphEl.textContent = "🖼";
+    thumb.appendChild(glyphEl);
     const img = new Image();
-    img.className = "block h-full w-full object-contain";
+    // relative: paints above the glyph (DOM order)
+    img.className = "relative block h-full w-full object-contain"
+      + " opacity-0 transition-opacity duration-300";
     img.loading = "lazy"; img.decoding = "async"; img.alt = entry.name;
-    img.src = thumbUrl(entry.rel, TILE_WIDTH);
-    img.onerror = () => { img.onerror = null; img.src = fileUrl(entry.rel); };
+    img.setAttribute("data-prio", "");   // fetchpriority target (see above)
     thumb.appendChild(img);
+    const onThumbReady = () => {
+      img.classList.remove("opacity-0");
+      img.classList.add("opacity-100");
+      glyphEl.remove();
+    };
+    thumbWanted.add(img);
+    card.__armThumb = () => requestThumb(entry, img, onThumbReady);
+    requestThumb(entry, img, onThumbReady);
   } else if(entry.kind === "video"){
     // placeholder (always visible when no poster is available)
     const placeholderEl = document.createElement("div");
-    placeholderEl.className = "pointer-events-none text-[44px] opacity-[.45]"; placeholderEl.textContent = "▶";
+    placeholderEl.className = "relative pointer-events-none text-[44px] opacity-[.45]"; placeholderEl.textContent = "▶";
     thumb.appendChild(placeholderEl);
-    // poster frame (404s silently when the server has no ffmpeg)
+    // poster frame (503s while the warm pass still generates it; 404s
+    // silently when the server has no ffmpeg — the ▶ then simply stays)
     const img = new Image();
-    img.className = "block h-full w-full object-contain";
+    img.className = "relative block h-full w-full object-contain"
+      + " opacity-0 transition-opacity duration-300";
     img.loading = "lazy"; img.alt = "";
-    img.src = thumbUrl(entry.rel, TILE_WIDTH);
-    img.onerror = () => img.remove();
+    img.setAttribute("data-prio", "");   // fetchpriority target (see above)
     thumb.appendChild(img);
+    const onPosterReady = () => {
+      img.classList.remove("opacity-0");
+      img.classList.add("opacity-100");
+      placeholderEl.remove();   // no longer needed once a frame shows
+    };
+    thumbWanted.add(img);
+    card.__armThumb = () => requestThumb(entry, img, onPosterReady);
+    requestThumb(entry, img, onPosterReady);
     // duration pill (bottom-right): the video's length once known
     // ("3:45" / "1:02:03"), the plain ▶ glyph until then. Auto-width —
     // the fixed square would clip longer durations.
@@ -377,14 +495,15 @@ export function renderGrid(){
     }
   }
   const frag = document.createDocumentFragment();
-  for(const entry of list) frag.appendChild(cardFor(entry));
+  const placedCards = [];
+  for(const entry of list){ const cardEl = cardFor(entry); placedCards.push(cardEl); frag.appendChild(cardEl); }
   grid.appendChild(frag);
   if(list.length >= VIRTUALIZE_MIN){
     // large list: keep only the rows near the viewport in the DOM
     if(enterVirtual(list)) renderWindow(list);   // queues the window's durations
     // measurement failed → the full render above stays, un-windowed:
-    // every card is on screen, so queue them all
-    else queueDurationFetch(list);
+    // every card is on screen, so queue them all (and re-arm thumbnails)
+    else { rearmPendingThumbs(placedCards); queueDurationFetch(list); }
   } else {
     exitVirtual();
     // fetchpriority="high" for the first ~dozen images (perf C5)
@@ -392,9 +511,10 @@ export function renderGrid(){
     for(const child of grid.children){
       if(highCount >= HIGH_PRIORITY_COUNT) break;
       if(child.tagName !== "FIGURE") continue;
-      const imgEl = child.querySelector("img");
+      const imgEl = child.querySelector("img[data-prio]");
       if(imgEl){ imgEl.setAttribute("fetchpriority", "high"); highCount++; }
     }
+    rearmPendingThumbs(placedCards);   // unfiltered-in parked cards retry too
     queueDurationFetch(list);
   }
   updateStatus();
@@ -513,6 +633,7 @@ function renderWindow(list){
   // place the window's cards (explicit row + column: the grid fills each
   // row left → right in list order, no dependence on auto-placement)
   const frag = document.createDocumentFragment();
+  const placedCards = [];
   let highCount = 0;
   for(let idx = startIdx; idx < endIdx; idx++){
     const entry = list[idx];
@@ -522,12 +643,16 @@ function renderWindow(list){
     cardEl.style.gridRowStart = String(Math.floor(idx / v.cols) + 1);
     cardEl.style.gridColumnStart = String((idx % v.cols) + 1);
     frag.appendChild(cardEl);
+    placedCards.push(cardEl);
     if(highCount < HIGH_PRIORITY_COUNT){
-      const imgEl = cardEl.querySelector("img");
+      const imgEl = cardEl.querySelector("img[data-prio]");
       if(imgEl){ imgEl.setAttribute("fetchpriority", "high"); highCount++; }
     }
   }
   grid.appendChild(frag);
+  // cards that scroll back into view get their thumbnail chain restarted
+  // (a chain parked off-DOM stops on its next tick; see rearmPendingThumbs)
+  rearmPendingThumbs(placedCards);
 
   // the spacers hold the rows outside the window (the pinned
   // grid-auto-rows gives every empty row the full card height)
@@ -611,7 +736,7 @@ export function appendEntries(newOnes){
       for(const child of [...grid.children].reverse()){
         if(highCount >= HIGH_PRIORITY_COUNT) break;
         if(child.tagName !== "FIGURE") continue;
-        const imgEl = child.querySelector("img");
+        const imgEl = child.querySelector("img[data-prio]");
         if(imgEl){ imgEl.setAttribute("fetchpriority", "high"); highCount++; }
       }
       // the new cards are on screen: queue their durations (the windowed
@@ -621,6 +746,19 @@ export function appendEntries(newOnes){
     }
   }
   updateStatus();
+}
+
+/* The rels of the folder tiles currently in the DOM (the scroll window).
+ * browse.js rides them along with the preview-status poll (`vis=`) so the
+ * server can queue the visible composites with priority. Cheap: the grid
+ * holds at most the window plus a margin of cards. */
+export function visiblePreviewRels(){
+  const rels = [];
+  for(const child of grid.children){
+    if(child.tagName !== "FIGURE") continue;
+    if(child.__kind === "dir" && child.__rel) rels.push(child.__rel);
+  }
+  return rels;
 }
 
 /* Re-request the folder previews that errored while the server was still

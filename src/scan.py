@@ -71,6 +71,7 @@ from .ctime import creation_time
 from .durations import (cancel_warm, ensure_durations, full_path, get_many,
                         start_warm)
 from .log import log_error
+from .thumbnails import cancel_thumb_warm, start_thumb_warm
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +390,7 @@ def clear_scan_cache() -> None:
         _mem = None
     _clear_sort_cache()
     cancel_warm()          # a duration pass for the old root must not outlive it
+    cancel_thumb_warm()    # ditto for the thumbnail warm pass
     try:
         os.remove(SCAN_CACHE_PATH)
     except OSError:
@@ -604,6 +606,7 @@ def _rescan_worker(root: str) -> None:
         _clear_sort_cache()
         _schedule_disk_write()
         start_warm(root, flat, scan_gen)   # fill the duration DB in the background
+        start_thumb_warm(root, flat, scan_gen)   # fill the thumb cache too
     except Exception as exc:
         log_error("[SCAN] background rescan failed: %r" % (exc,))
     finally:
@@ -664,6 +667,7 @@ def _load_entries(root: str, now: float, ttl: float) -> tuple:
         _clear_sort_cache()
         _schedule_disk_write()
         start_warm(root, entries, gen)
+        start_thumb_warm(root, entries, gen)
         return entries, gen
 
     with _mem_lock:
@@ -675,6 +679,7 @@ def _load_entries(root: str, now: float, ttl: float) -> tuple:
         # filling after a restart too (the stale branch refreshes via
         # _rescan_async, whose worker warms the new state itself).
         start_warm(root, disk["entries"], disk["_gen"])
+        start_thumb_warm(root, disk["entries"], disk["_gen"])
         return disk["entries"], disk["_gen"]
     _rescan_async(root)                # stale on-disk cache: serve + refresh
     return disk["entries"], disk["_gen"]

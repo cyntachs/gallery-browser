@@ -17,8 +17,10 @@ Endpoints
   GET  /api/browse        one folder's entries (dirs + media)
   GET  /api/gallery       a page of the full media set (server-side sorted)
   POST /api/durations     video lengths for a batch of rel paths (probe-on-demand)
-  GET  /thumb             generated or pass-through thumbnail
-  GET  /preview           one composite folder-preview image (browse tiles)
+  GET  /thumb             cached thumbnail (503 while the background warm
+                          pass still generates it) or pass-through original
+  GET  /preview           one composite folder-preview image (browse tiles;
+                          503 while the warm pool still generates it)
   GET  /api/preview-status  generation status of a folder's child previews
   GET  /file              the full file, with HTTP Range support
 """
@@ -58,9 +60,10 @@ from .config import (
 from .ctime import creation_time
 from .durations import BATCH_MAX, ensure_durations, get_many
 from .log import log_error, log_warn
-from .preview import COMP_DIR, composite_exists, get_composite_path, generate_composite
+from .preview import (COMP_DIR, composite_exists, get_composite_path,
+                      generate_composite)
 from .scan import clear_scan_cache, get_gallery
-from .thumbnails import FFMPEG, generate_thumb
+from .thumbnails import FFMPEG, enqueue_thumb_priority, get_thumb_cache_path
 
 
 # ---------------------------------------------------------------------------
@@ -109,8 +112,13 @@ _preview_dirty_lock: threading.Lock = threading.Lock()
 _preview_saver_started: bool = False
 
 # composite warm-up pool: a fixed worker count drains the job queue (see
-# the pool comment below for the concurrency rationale).
+# the pool comment below for the concurrency rationale). A second, smaller
+# priority queue holds the composites for the folder tiles the client is
+# actually showing (the preview-status poll reports them via `vis=`); the
+# pool workers drain it before the normal queue so visible tiles fill in
+# first while the rest of the view keeps warming in the background.
 _warm_queue: "queue.Queue" = queue.Queue()
+_comp_prio_queue: "queue.Queue" = queue.Queue()
 _warm_pool: list = []
 _warm_pool_lock: threading.Lock = threading.Lock()
 _WARM_WORKERS_MAX: int = 8
@@ -124,7 +132,7 @@ _WARM_WORKERS_MAX: int = 8
 # bumps its mtime and invalidates the entry). Re-visits are O(1).
 # LRU-bounded at 1024 folders.
 _BROWSE_CACHE_MAX: int = 1024
-_browse_cache: "OrderedDict" = OrderedDict()  # folder path -> {"mtime": int, "by_preview": {bool: entries}}
+_browse_cache: "OrderedDict" = OrderedDict()  # folder path -> {"mtime": int, "entries": list}
 _browse_cache_lock: threading.Lock = threading.Lock()
 
 # connection-level failures: safe to swallow in routing wrappers — the
@@ -238,7 +246,12 @@ def list_folder_media(folder_path: str, root: str, limit: int) -> list:
 def get_current_items(full: str, root: str, limit: int = 4) -> list:
     """Preview list for `full`, mtime-aware: recomputed when the folder's
     mtime changed (files added/removed/renamed).  No warm-up side effects;
-    safe to call from read-only endpoints."""
+    safe to call from read-only endpoints.
+
+    The (expensive: scandir + per-file stat) walk runs OUTSIDE
+    _preview_lock — it happens on warm-pool worker threads (discovery
+    jobs), and a walking worker must never block request threads that
+    only read the cache."""
     try:
         folder_mtime = int(os.stat(full).st_mtime)
     except OSError:
@@ -247,9 +260,11 @@ def get_current_items(full: str, root: str, limit: int = 4) -> list:
         cache_entry = _preview_cache.get(full)
         if cache_entry is not None and cache_entry.get("mtime") == folder_mtime:
             _preview_cache.move_to_end(full)   # LRU touch (perf M2)
-            items = list(cache_entry.get("items") or [])
-        else:
-            items = list_folder_media(full, root, limit)
+            return list(cache_entry.get("items") or [])
+    items = list_folder_media(full, root, limit)   # walk outside the lock
+    with _preview_lock:
+        cache_entry = _preview_cache.get(full)
+        if cache_entry is None or cache_entry.get("mtime") != folder_mtime:
             _preview_cache[full] = {"mtime": folder_mtime, "items": items,
                                     "warmed": False}
             while len(_preview_cache) > 1024:  # LRU-evict the single oldest
@@ -258,6 +273,22 @@ def get_current_items(full: str, root: str, limit: int = 4) -> list:
                 _preview_cache.popitem(last=False)
             _mark_preview_dirty()   # debounced — coalesced, not per-folder
     return items
+
+
+def _cached_items(full: str):
+    """(items, known) from the preview cache — no walk, no side effects.
+    known=False means the folder's item list has not been computed for its
+    current mtime yet (first sighting, mtime change, or LRU eviction)."""
+    try:
+        folder_mtime = int(os.stat(full).st_mtime)
+    except OSError:
+        return None, False
+    with _preview_lock:
+        cache_entry = _preview_cache.get(full)
+        if cache_entry is not None and cache_entry.get("mtime") == folder_mtime:
+            _preview_cache.move_to_end(full)
+            return list(cache_entry.get("items") or []), True
+    return None, False
 
 
 def _reset_preview_state() -> None:
@@ -276,11 +307,12 @@ def _reset_preview_state() -> None:
         _preview_failed.clear()
     with _browse_cache_lock:
         _browse_cache.clear()
-    while True:   # discard queued-but-unstarted warm jobs
-        try:
-            _warm_queue.get_nowait()
-        except queue.Empty:
-            break
+    for _q in (_warm_queue, _comp_prio_queue):
+        while True:   # discard queued-but-unstarted warm jobs
+            try:
+                _q.get_nowait()
+            except queue.Empty:
+                break
     try:
         os.remove(_PREVIEW_CACHE_PATH)
     except OSError:
@@ -301,26 +333,39 @@ def _reset_preview_state() -> None:
 
 def _warm_worker() -> None:
     """One pool worker: drain (folder, root, items) jobs and build each
-    composite.  generate_composite() is idempotent and per-output locked, so
-    it is safe to run alongside on-demand /preview requests for the same
-    folder."""
+    composite.  `items` may be None — a DISCOVERY job: the worker computes
+    the item list (the walk) here, off the request path, then builds.
+    generate_composite() is idempotent and per-output locked, so it is safe
+    to run alongside on-demand /preview requests for the same folder."""
     while True:
-        job = _warm_queue.get()
+        # visible-folder jobs first; the normal queue otherwise
+        try:
+            job = _comp_prio_queue.get_nowait()
+            from_prio = True
+        except queue.Empty:
+            job = _warm_queue.get()
+            from_prio = False
         if job is None:            # shutdown sentinel (reserved)
-            _warm_queue.task_done()
+            if not from_prio:
+                _warm_queue.task_done()
             break
-        build_ok = False
+        build_ok = None            # None = nothing to build (empty folder)
         job_folder_mtime = -1
         try:
             # Unpack inside the try: a malformed job must raise, not kill
             # the worker (the pool never heals) and strand the folder in
             # _warming forever.
             full, root, items = job
-            # The composite is displayed in a ~190-250 CSS px card; the
-            # preview_width default (480 px) keeps it sharp on retina screens
-            # while staying a few KB even for big originals.
-            width = int(get_config()["preview_width"])
-            build_ok = generate_composite(full, items, root, width) is not None
+            if items is None:
+                # discovery job: walk the folder here (in the background)
+                # and persist the item list for later fast paths
+                items = get_current_items(full, root, 4)
+            if items:
+                # The composite is displayed in a ~190-250 CSS px card; the
+                # preview_width default (480 px) keeps it sharp on retina
+                # screens while staying a few KB even for big originals.
+                width = int(get_config()["preview_width"])
+                build_ok = generate_composite(full, items, root, width) is not None
         except Exception:
             pass  # the composite is an optimization — never fatal
         finally:
@@ -329,10 +374,12 @@ def _warm_worker() -> None:
                 with _preview_lock:
                     _warming.discard(job_folder)
                     # H1: only a genuinely failed build marks the folder
-                    # terminal-failed; a success clears any stale mark.
+                    # terminal-failed; a success clears any stale mark and
+                    # an empty folder (build_ok None) is simply "nothing to
+                    # preview".
                     if build_ok:
                         _preview_failed.pop(job_folder, None)
-                    else:
+                    elif build_ok is False:
                         try:
                             job_folder_mtime = int(os.stat(job_folder).st_mtime)
                         except OSError:
@@ -342,7 +389,10 @@ def _warm_worker() -> None:
                     if cache_entry:
                         cache_entry["warmed"] = True
             _mark_preview_dirty()
-            _warm_queue.task_done()
+            if from_prio:
+                _comp_prio_queue.task_done()
+            else:
+                _warm_queue.task_done()
 
 
 def _ensure_warm_pool() -> None:
@@ -367,31 +417,51 @@ def _ensure_warm_pool() -> None:
             worker.start()
 
 
-def get_folder_preview(full: str, root: str, limit: int = 4) -> list:
-    """Cached preview list for a Browse tile (cheap, non-recursive peek).
+def get_folder_preview(full: str, root: str, limit: int = 4,
+                       priority: bool = False):
+    """Cached preview list for a Browse tile, or None when unknown.
 
-    Returns [] on any error. The first sighting of a folder spawns a
-    background composite build; the browse response itself never blocks on
-    generation, and repeat visits are served from the cache.
-    """
-    items = get_current_items(full, root, limit)
-    if not items:
-        return items
+    Never walks the folder on the request path: a folder whose item list is
+    not in the cache yet gets a background DISCOVERY job (the warm pool
+    walks it and builds its composite); /api/preview answers 503 until then
+    and the client's preview-status poll settles the tile.  Repeat visits
+    are served from the cache.  Without ffmpeg there is no composite pool
+    to discover with and /preview needs the item list for its pass-through
+    fallback, so that one case still walks (one folder per request;
+    request threads run concurrently)."""
+    if not FFMPEG:
+        return get_current_items(full, root, limit)
+    items, known = _cached_items(full)
     spawn = False
     with _preview_lock:
-        # Warm unless this folder's composite already exists for the
-        # *current* preview width.  Checking the actual cache file (rather
-        # than only the flag in folder_previews.json) self-heals old cache
-        # formats from before composites existed and re-warms after a
-        # preview_width change or a cleared cache/ directory.
-        preview_width = int(get_config()["preview_width"])
-        # Without ffmpeg a composite can never exist, so queueing the build
-        # (which returns immediately) would just re-run on every visit.
-        if (FFMPEG and full not in _warming
-                and not composite_exists(full, items, preview_width)):
-            # H1: a previously failed build stays terminal while the folder's
-            # content is unchanged — only an mtime change (files added,
-            # removed or renamed inside) lifts the mark and retries.
+        if known:
+            # Warm unless this folder's composite already exists for the
+            # *current* preview width.  Checking the actual cache file
+            # (rather than only the flag in folder_previews.json)
+            # self-heals old cache formats from before composites existed
+            # and re-warms after a preview_width change or a cleared
+            # cache/ directory.
+            preview_width = int(get_config()["preview_width"])
+            if (items and full not in _warming
+                    and not composite_exists(full, items, preview_width)):
+                # H1: a previously failed build stays terminal while the
+                # folder's content is unchanged — only an mtime change
+                # (files added, removed or renamed inside) lifts the mark
+                # and retries.
+                failed_at = _preview_failed.get(full)
+                if failed_at is not None:
+                    try:
+                        now_mtime = int(os.stat(full).st_mtime)
+                    except OSError:
+                        now_mtime = -1
+                    if now_mtime == failed_at:
+                        return items      # terminal — do not re-enqueue
+                    del _preview_failed[full]   # content changed → retry
+                _warming.add(full)
+                spawn = True
+        elif full not in _warming:
+            # unknown item list: queue a discovery job (walk + composite);
+            # the same terminal gate keeps a doomed folder from spinning
             failed_at = _preview_failed.get(full)
             if failed_at is not None:
                 try:
@@ -399,13 +469,14 @@ def get_folder_preview(full: str, root: str, limit: int = 4) -> list:
                 except OSError:
                     now_mtime = -1
                 if now_mtime == failed_at:
-                    return items          # terminal — do not re-enqueue
+                    return None           # terminal — stays queued-out
                 del _preview_failed[full]  # content changed → retry
             _warming.add(full)
             spawn = True
     if spawn:
         _ensure_warm_pool()
-        _warm_queue.put((full, root, items))
+        queue_dest = _comp_prio_queue if priority else _warm_queue
+        queue_dest.put((full, root, items))   # items None = discovery job
     return items
 
 
@@ -509,8 +580,8 @@ class Handler(BaseHTTPRequestHandler):
 
     Methods (routing): do_GET, do_POST, route_get
     Methods (endpoints): api_webui, api_config_get, api_config_post,
-    api_durations, api_browse, api_gallery, api_thumb, api_preview,
-    api_preview_status, api_file
+    api_durations, api_browse, api_gallery, api_thumb,
+    api_preview, api_preview_status, api_file
     Methods (helpers): send_response_body, send_error_json,
     read_json_body, serve_file
     """
@@ -744,8 +815,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if url_path == "/api/browse":
-            preview = (query.get("preview") or ["1"])[0] == "1"
-            self.api_browse(path, preview)
+            self.api_browse(path)
             return
 
         if url_path == "/api/gallery":
@@ -784,7 +854,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if url_path == "/api/preview-status":
-            self.api_preview_status(path)
+            self.api_preview_status(path, query)
             return
 
         if url_path == "/file":
@@ -800,10 +870,15 @@ class Handler(BaseHTTPRequestHandler):
 
         Fixed assets used to go out with the default no-store and no ETag,
         so every full page load re-downloaded and re-parsed ~115 KB of
-        CSS/JS (perf H5). Now they are cacheable for a day, and a matching
-        If-None-Match (manual refresh) is answered with a bodyless 304.
-        Asset content is fixed per install; worst case after an update the
-        user's browser serves one stale page until a hard reload.
+        CSS/JS (perf H5). A 24 h max-age was tried first, but it made every
+        update invisible until a hard reload: a stale client module served
+        from the browser cache kept talking to the new server (e.g. the old
+        cards.js keyed folder tiles off a browse field the new server no
+        longer sent, and dropped video posters on the first 503). The bundle
+        is therefore revalidated on every navigation: ETag + no-cache means
+        a bodyless 304 (~200 bytes) when unchanged — still far cheaper than
+        re-downloading the bundle — and an update lands on the very next
+        normal page load with no hard reload.
         """
         name, content_type = WEBUI_ASSETS[url_path]
         asset_path = os.path.realpath(os.path.join(WEBUI_DIR, name))
@@ -829,7 +904,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_response_body(200, body, content_type,
                    extra_headers={"ETag": etag,
-                                  "Cache-Control": "public, max-age=86400"})
+                                  "Cache-Control": "no-cache"})
 
     def api_config_get(self):
         """Current configuration, including user settings."""
@@ -912,9 +987,16 @@ class Handler(BaseHTTPRequestHandler):
             pairs.append((rel_clean, full, int(file_stats.st_mtime)))
         self.send_response_body(200, {"durations": ensure_durations(pairs)})
 
-    def api_browse(self, rel, preview=True):
-        """One folder's entries (dirs + media), with optional per-directory
-        preview lists (perf M4: cached per folder mtime)."""
+    def api_browse(self, rel):
+        """One folder's entries (dirs + media).
+
+        Sub-folder preview lists are deliberately NOT computed here: the
+        walk per sub-folder (scandir + per-file stat) used to run
+        synchronously for every directory entry, which made opening a
+        folder with many sub-folders take seconds.  Item lists are
+        discovered by the warm pool in the background (get_folder_preview
+        queues discovery jobs); folder tiles settle via /api/preview-status
+        instead of waiting on this request."""
         full, rel_clean = safe_resolve(rel)
         if full is None or not os.path.isdir(full):
             self.send_error_json(404, "directory not found (or outside root)")
@@ -928,9 +1010,8 @@ class Handler(BaseHTTPRequestHandler):
         entries = None
         with _browse_cache_lock:
             cached = _browse_cache.get(full)
-            if cached is not None and cached["mtime"] == folder_mtime \
-                    and preview in cached["by_preview"]:
-                entries = cached["by_preview"][preview]   # re-visit: O(1) (perf M4)
+            if cached is not None and cached["mtime"] == folder_mtime:
+                entries = cached["entries"]   # re-visit: O(1) (perf M4)
                 _browse_cache.move_to_end(full)
         if entries is None:
             entries = []
@@ -962,8 +1043,6 @@ class Handler(BaseHTTPRequestHandler):
                                 "ctime": int(file_stats.st_mtime) if kind == "dir"
                                 else creation_time(entry.path, file_stats),
                             }
-                            if kind == "dir" and preview:
-                                browse_entry["preview"] = get_folder_preview(entry.path, root)
                             entries.append(browse_entry)
                         except OSError:
                             continue
@@ -974,10 +1053,10 @@ class Handler(BaseHTTPRequestHandler):
             with _browse_cache_lock:
                 slot = _browse_cache.get(full)
                 if slot is not None and slot["mtime"] == folder_mtime:
-                    slot["by_preview"][preview] = entries
+                    slot["entries"] = entries
                 else:
                     _browse_cache[full] = {"mtime": folder_mtime,
-                                           "by_preview": {preview: entries}}
+                                           "entries": entries}
                     while len(_browse_cache) > _BROWSE_CACHE_MAX:
                         _browse_cache.popitem(last=False)
         parent = None
@@ -1002,26 +1081,35 @@ class Handler(BaseHTTPRequestHandler):
         """One composite JPEG for a folder tile (up to 4 newest frames).
 
         Served from the composite cache when it is ready; otherwise the
-        folder is (re)started into the background warm-up and the client
-        gets a 503 it should poll its way through via /api/preview-status.
-        Without ffmpeg we cannot composite: a folder with at least one image
-        falls back to passing the first image original through (same as the
-        old per-image /thumb behaviour); a video-only folder gets a 404 — a
-        terminal state the client recognises (no more 503-forever loop).
-        """
+        folder is (re)started into the background warm-up (or, on a first
+        sighting, a discovery job) and the client gets a 503 it should poll
+        its way through via /api/preview-status.
+        Without ffmpeg we cannot composite: a folder with at least one
+        image falls back to passing the first image original through (same
+        as the old per-image /thumb behaviour); a video-only folder gets a
+        404 — a terminal state the client recognises (no more 503-forever
+        loop)."""
         full, _ = safe_resolve(rel)
         if full is None or not os.path.isdir(full):
             self.send_error_json(404, "folder not found (or outside root)")
             return
         root = get_real_root()
-        items = get_folder_preview(full, root)
+        # a /preview request comes from a tile the client is showing:
+        # enqueue its composite with priority
+        items = get_folder_preview(full, root, priority=True)
+        if items is None:
+            # item list not computed yet — a discovery/warm job is queued;
+            # the client's preview-status poll settles the tile
+            self.send_error_json(503, "preview is still being generated; retry shortly")
+            return
         if not items:
             self.send_error_json(404, "no previewable media in folder")
             return
-        preview_width = int(get_config()["preview_width"])
+        config = get_config()
         comp_path = None   # get_composite_path() is deterministic — cheap check
         try:
-            candidate = get_composite_path(full, items, preview_width)
+            candidate = get_composite_path(full, items,
+                                           int(config["preview_width"]))
             if is_nonempty_file(candidate):   # one os.stat (perf M5)
                 comp_path = candidate
         except Exception:
@@ -1057,7 +1145,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_error_json(503, "preview is still being generated; retry shortly")
 
-    def api_preview_status(self, rel):
+    def api_preview_status(self, rel, query):
         """Generation status of the direct sub-folders' previews.
 
         Per sub-folder: "ready" (composite cached), "warming" (background
@@ -1071,6 +1159,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         root = get_real_root()
         preview_width = int(get_config()["preview_width"])
+        # the client reports which folder tiles are on screen (vis=, comma-
+        # separated rels); those get their composite builds queued with
+        # priority so the visible window fills in before the rest
+        vis_raw = (query.get("vis") or [""])[0].strip()
+        vis_names = set()
+        if vis_raw:
+            vis_names = {part.rsplit("/", 1)[-1]
+                         for part in vis_raw.split(",") if part.strip()}
         folders = {}
         warming = 0
         try:
@@ -1086,13 +1182,25 @@ class Handler(BaseHTTPRequestHandler):
                     # enqueued is enqueued here too — every folder with
                     # media is therefore either ready, warming, or truly
                     # failed.  "failed" can no longer fire transiently.
-                    items = get_folder_preview(entry.path, root)
-                    if not items:
-                        folders[entry.name] = "none"
-                        continue
+                    items = get_folder_preview(entry.path, root,
+                                               priority=entry.name in vis_names)
                     with _preview_lock:
                         is_warming = entry.path in _warming
                         is_failed = entry.path in _preview_failed
+                    if items is None:
+                        # item list unknown: a discovery job is queued (or
+                        # a terminal mark blocks re-enqueueing) — report
+                        # warming so the client keeps polling; is_failed
+                        # settles the tile as failed instead
+                        if is_failed:
+                            folders[entry.name] = "failed"
+                        else:
+                            folders[entry.name] = "warming"
+                            warming += 1
+                        continue
+                    if not items:
+                        folders[entry.name] = "none"
+                        continue
                     if not FFMPEG:
                         # No compositor: image folders still get a working
                         # pass-through preview via /preview (honest "ready"),
@@ -1122,8 +1230,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response_body(200, {"folders": folders, "warming": warming})
 
     def api_thumb(self, rel, query):
-        """Thumbnail for a media file: generated JPEG when configured,
-        otherwise the original passed through (images)."""
+        """Thumbnail for a media file: cached JPEG when configured,
+        otherwise the original passed through (images).
+
+        Generation is a background task (the scan-driven warm pass), never
+        a request-thread job: a cache miss answers 503 and the client
+        retries until the warm pass lands the artifact."""
         full, _ = safe_resolve(rel)
         if full is None or not os.path.isfile(full):
             self.send_error_json(404, "file not found (or outside root)")
@@ -1139,11 +1251,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         config = get_config()
         width = int(config["thumb_width"])
-        # Optional client-requested width (folder preview tiles use it, so
-        # they get a small cached JPEG instead of a full-size image).  When a
-        # width is requested, even *small* originals are downscaled instead of
-        # passed through — for a tile the pixel size, not the file size, is
-        # what matters.
+        # Optional client-requested width (cards request the configured
+        # thumb_width, so they get a small cached JPEG instead of a
+        # full-size image).  When a width is requested, even *small*
+        # originals are downscaled instead of passed through — for a tile
+        # the pixel size, not the file size, is what matters.
         width_param = (query.get("w") or [""])[0].strip()
         force_small = False
         if width_param:
@@ -1157,13 +1269,24 @@ class Handler(BaseHTTPRequestHandler):
                 and not (force_small and config["image_downscale"])):
             self.serve_file(full, file_stats, get_image_ctype(full))
             return
-        thumb_path = generate_thumb(full, file_stats.st_size,
-                                    int(file_stats.st_mtime), width, kind)
-        if thumb_path is None:
+        if not FFMPEG:
+            # no compositor: images pass through, posters can never exist
             if kind == "image":
                 self.serve_file(full, file_stats, get_image_ctype(full))
             else:
                 self.send_error_json(404, "thumbnail unavailable")
+            return
+        thumb_path = get_thumb_cache_path(full, file_stats.st_size,
+                                          int(file_stats.st_mtime),
+                                          width, kind)
+        if not is_nonempty_file(thumb_path):
+            # the background pass hasn't landed it yet — 503, never a
+            # synchronous ffmpeg run in this request thread. The miss is a
+            # visibility signal: queue a high-priority build so the tile the
+            # client is showing fills in ahead of the scan-order warm pass.
+            enqueue_thumb_priority(full, file_stats.st_size,
+                                   int(file_stats.st_mtime), width, kind)
+            self.send_error_json(503, "thumbnail is still being generated; retry shortly")
             return
         try:
             with open(thumb_path, "rb") as thumb_file:

@@ -19,14 +19,17 @@ import os
 import shutil
 import subprocess
 import threading
+from collections import deque
 from typing import Optional
 
 from .config import (
     THUMB_DIR,
     MAX_THUMB_BYTES,
     ensure_cache_dirs,
+    get_config,
     is_nonempty_file,
 )
+from .log import log_error
 
 
 # ---------------------------------------------------------------------------
@@ -89,8 +92,15 @@ def generate_thumb(full_path: str, size: int, mtime: float,
         # cache key with a truncated file forever.)  A leftover zero-byte
         # thumb_path is simply replaced below.  The ".part" suffix hides the
         # ".jpg" extension, so the ffmpeg commands below name the muxer
-        # explicitly ("-f", "image2") — exactly as preview.py does.
+        # explicitly ("-f", "image2", "-update", "1") — exactly as
+        # preview.py does.
         part_path = thumb_path + ".part"
+        # The cache dirs are created once at startup; if one is removed
+        # out-of-band (cache cleanup, manual deletion) ffmpeg cannot create
+        # its .part output inside a missing directory.  Recreate it here —
+        # cold path only — so generation self-heals instead of failing
+        # until restart.
+        os.makedirs(THUMB_DIR, exist_ok=True)
         # Bounded concurrency for the expensive probe+encode (perf H4) —
         # see GENERATE_SEM.
         with GENERATE_SEM:
@@ -119,12 +129,14 @@ def generate_thumb(full_path: str, size: int, mtime: float,
             if kind == "video":
                 # seek before -i for a fast poster frame (perf H3)
                 cmd = ([FFMPEG, "-y", "-ss", seek, "-i", full_path]
-                       + extra_args + ["-frames:v", "1", "-q:v", "7", "-f", "image2",
-                                      part_path])
+                       + extra_args + ["-frames:v", "1", "-q:v", "7",
+                                       "-f", "image2", "-update", "1",
+                                       part_path])
             else:
                 cmd = ([FFMPEG, "-y", "-i", full_path]
-                       + extra_args + ["-frames:v", "1", "-q:v", "7", "-f", "image2",
-                                      part_path])
+                       + extra_args + ["-frames:v", "1", "-q:v", "7",
+                                       "-f", "image2", "-update", "1",
+                                       part_path])
 
             try:
                 _run(cmd, timeout=20)
@@ -267,3 +279,182 @@ def _probe_video(path: str) -> Optional[tuple]:
         return width, height, duration
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------------
+# 4. Background warm pass (low priority)
+# ---------------------------------------------------------------------------
+
+# Fills cache/thumbs/ after every installed scan state, so a page visit is
+# almost always a cache hit instead of an inline ffmpeg run in the request
+# thread.  Modeled directly on the duration warmer
+# (durations.start_warm): ONE daemon thread encoding ONE artifact at a time
+# under the shared GENERATE_SEM — strictly behind anything the user is
+# looking at (combined with the duration warmer, background ffmpeg/ffprobe
+# work stays at <= 2 concurrent processes against the 2 x cpu_count cap).
+#
+# Bookkeeping mirrors durations.py too: every start_thumb_warm()/
+# cancel_thumb_warm() bumps _warm_gen; a running pass compares its captured
+# token between items and aborts when superseded — a root change or a newer
+# scan must never let an old pass encode stale paths.  _warm_last_gen makes
+# a scan state warm at most once (the disk-cache and rescan paths can both
+# land on the same state).
+_warm_lock: threading.Lock = threading.Lock()
+_warm_gen: int = 0
+_warm_last_gen: int | None = None
+
+
+def start_thumb_warm(root: str, entries: list, scan_gen: int) -> None:
+    """Start (or supersede) the low-priority background thumbnail pass for
+    a freshly installed scan state.
+
+    `entries` is the scan's flat entry list and `scan_gen` its unique
+    generation: a generation is only ever warmed once, and every new pass
+    supersedes the previous one.  No-op without ffmpeg or entries.
+
+    The job list runs in two waves — image thumbnails first, then video
+    thumbnails (video posters pay a probe + decode, images are cheap), so
+    the sharp tiles fill before the slowest artifact class starts.  Within
+    a wave the scan order is kept.
+
+    Images are warmed whenever downscaling is configured on: the client
+    requests tiles with an explicit width (&w=, which makes /thumb
+    downscale even small originals), so every image gets an artifact —
+    including the small ones a bare /thumb would pass through."""
+    global _warm_gen, _warm_last_gen
+    if not FFMPEG or not entries:
+        return
+    config = get_config()
+    downscale = bool(config.get("image_downscale"))
+    width = int(config["thumb_width"])
+
+    def _thumb_wanted(entry: dict) -> bool:
+        # With image_downscale off, /thumb passes images through and no
+        # artifact is ever generated for them; videos always need a poster.
+        return entry.get("kind") != "image" or downscale
+
+    jobs: list = []
+    for kind in ("image", "video"):
+        jobs += [entry for entry in entries
+                 if entry.get("kind") == kind and _thumb_wanted(entry)]
+    if not jobs:
+        return
+    with _warm_lock:
+        if scan_gen == _warm_last_gen:
+            return                  # this scan state is already warmed
+        _warm_last_gen = scan_gen
+        _warm_gen += 1
+        gen = _warm_gen
+    threading.Thread(target=_warm_worker, args=(root, gen, jobs, width),
+                     daemon=True, name="thumb-warm").start()
+
+
+def cancel_thumb_warm() -> None:
+    """Supersede any in-flight warm pass (called on root change).
+
+    The visibility-priority queue is cleared with it: jobs enqueued for the
+    old root must not keep encoding stale paths after a root change."""
+    global _warm_gen
+    with _warm_lock:
+        _warm_gen += 1
+    with _prio_lock:
+        _prio_queue.clear()
+        _prio_pending.clear()
+
+
+# ---------------------------------------------------------------------------
+# 5. Visibility-prioritized thumbnails
+# ---------------------------------------------------------------------------
+# A /thumb cache miss IS a visibility signal: the client only fetches the
+# tiles it is showing, and keeps retrying them while they warm. api_thumb()
+# therefore enqueues every miss here, deduplicated by cache path, and a
+# dedicated worker drains the queue ahead of the scan-order warm pass — so
+# what the user looks at fills in first while the rest of the library keeps
+# warming in the background. Same conventions as the warm pass: request
+# threads never run ffmpeg, and concurrency stays bounded by GENERATE_SEM.
+
+PRIO_QUEUE_MAX = 512          # bounded; the low-priority pass covers the rest
+
+_prio_lock: threading.Lock = threading.Lock()
+_prio_queue: deque = deque()
+_prio_pending: set = set()    # cache paths already queued (dedupe)
+_prio_running = False
+
+
+def enqueue_thumb_priority(full_path: str, size: int, mtime: int,
+                           width: int, kind: str) -> None:
+    """Queue a high-priority thumbnail for a file the client is showing.
+
+    Deduplicated by cache path and bounded; never raises and never blocks
+    the request thread. No-op without ffmpeg (nothing would generate)."""
+    if not FFMPEG:
+        return
+    thumb_path = get_thumb_cache_path(full_path, size, mtime, width, kind)
+    if is_nonempty_file(thumb_path):
+        return
+    global _prio_running
+    with _prio_lock:
+        if thumb_path in _prio_pending or len(_prio_queue) >= PRIO_QUEUE_MAX:
+            return
+        _prio_pending.add(thumb_path)
+        _prio_queue.append((full_path, int(size), int(mtime), width, kind,
+                            thumb_path))
+        if not _prio_running:
+            _prio_running = True
+            threading.Thread(target=_prio_worker, daemon=True,
+                             name="thumb-prio").start()
+
+
+def _prio_worker() -> None:
+    """Drain the priority queue until empty, then retire (the next enqueue
+    starts a fresh worker). Cancel (root change) clears the queue, which
+    retires this worker between jobs too."""
+    global _prio_running
+    try:
+        while True:
+            with _prio_lock:
+                if not _prio_queue:
+                    return
+                full, size, mtime, width, kind, thumb_path = _prio_queue.popleft()
+            try:
+                # stat fresh: a file that vanished since the request is
+                # skipped; a replaced file warms under the key /thumb will
+                # compute for its CURRENT stamp instead of poisoning this one
+                file_stats = os.stat(full)
+                if not is_nonempty_file(thumb_path):
+                    generate_thumb(full, file_stats.st_size,
+                                   int(file_stats.st_mtime), width, kind)
+            except Exception as exc:
+                log_error("[THUMB] priority pass failed: %r" % (exc,), "THUMB")
+            finally:
+                with _prio_lock:
+                    _prio_pending.discard(thumb_path)
+    finally:
+        with _prio_lock:
+            _prio_running = False
+
+
+def _warm_worker(root: str, gen: int, jobs: list, width: int) -> None:
+    """Background pass body: generate one artifact at a time under the
+    shared GENERATE_SEM.  Aborts silently between jobs when superseded —
+    a stale pass must never encode paths that no longer exist."""
+    try:
+        for entry in jobs:
+            with _warm_lock:
+                superseded = _warm_gen != gen
+            if superseded:
+                return
+            full = os.path.join(root, entry["rel"].replace("/", os.sep))
+            try:
+                # stat fresh: the cache key must match exactly what
+                # /thumb would compute for the file's current state
+                # (a file replaced since the scan warms under its new key
+                # instead of poisoning the old one)
+                file_stats = os.stat(full)
+            except OSError:
+                continue            # vanished since the scan — skip
+            kind = entry.get("kind") or "image"
+            generate_thumb(full, file_stats.st_size,
+                           int(file_stats.st_mtime), width, kind)
+    except Exception as exc:
+        log_error("[THUMB] background warm pass failed: %r" % (exc,), "THUMB")
