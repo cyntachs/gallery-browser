@@ -372,12 +372,18 @@ def cancel_thumb_warm() -> None:
 # what the user looks at fills in first while the rest of the library keeps
 # warming in the background. Same conventions as the warm pass: request
 # threads never run ffmpeg, and concurrency stays bounded by GENERATE_SEM.
+#
+# The queue is a LIFO stack (newest job pops first), not a FIFO: navigating
+# from folder A to folder B enqueues B's jobs on top of A's remainder, so
+# the view the user is looking at NOW wins over stale visibility signals.
+# A repeat miss also bumps an already-queued job to the top, so pending
+# jobs rise with recency while the client keeps retrying them.
 
 PRIO_QUEUE_MAX = 512          # bounded; the low-priority pass covers the rest
 
 _prio_lock: threading.Lock = threading.Lock()
-_prio_queue: deque = deque()
-_prio_pending: set = set()    # cache paths already queued (dedupe)
+_prio_queue: deque = deque()          # stack of cache-path keys, newest last
+_prio_pending: dict = {}              # cache path -> job tuple (dedupe/bump)
 _prio_running = False
 
 
@@ -385,20 +391,32 @@ def enqueue_thumb_priority(full_path: str, size: int, mtime: int,
                            width: int, kind: str) -> None:
     """Queue a high-priority thumbnail for a file the client is showing.
 
-    Deduplicated by cache path and bounded; never raises and never blocks
-    the request thread. No-op without ffmpeg (nothing would generate)."""
+    LIFO stack: the newest visibility signal wins, so the folder the user
+    is looking at NOW fills in before an older folder's leftovers. A repeat
+    miss for an already-queued path bumps that job to the top — the client
+    keeps retrying visible cards, so recency keeps pushing. Jobs currently
+    being generated are left alone (the next retry hits the cache when the
+    run lands). Deduplicated by cache path and bounded; never raises and
+    never blocks the request thread. No-op without ffmpeg."""
     if not FFMPEG:
         return
     thumb_path = get_thumb_cache_path(full_path, size, mtime, width, kind)
     if is_nonempty_file(thumb_path):
         return
+    job = (full_path, int(size), int(mtime), width, kind)
     global _prio_running
     with _prio_lock:
-        if thumb_path in _prio_pending or len(_prio_queue) >= PRIO_QUEUE_MAX:
+        if thumb_path in _prio_pending:
+            try:
+                _prio_queue.remove(thumb_path)   # bump: rise to the stack top
+            except ValueError:
+                return                           # already generating it
+            _prio_queue.append(thumb_path)
             return
-        _prio_pending.add(thumb_path)
-        _prio_queue.append((full_path, int(size), int(mtime), width, kind,
-                            thumb_path))
+        if len(_prio_queue) >= PRIO_QUEUE_MAX:
+            return                               # bounded; low pass covers rest
+        _prio_pending[thumb_path] = job
+        _prio_queue.append(thumb_path)
         if not _prio_running:
             _prio_running = True
             threading.Thread(target=_prio_worker, daemon=True,
@@ -406,16 +424,18 @@ def enqueue_thumb_priority(full_path: str, size: int, mtime: int,
 
 
 def _prio_worker() -> None:
-    """Drain the priority queue until empty, then retire (the next enqueue
-    starts a fresh worker). Cancel (root change) clears the queue, which
-    retires this worker between jobs too."""
+    """Drain the priority stack until empty, then retire (the next enqueue
+    starts a fresh worker). The NEWEST queued job pops first, so the folder
+    the user navigated to last fills in before older bursts. Cancel (root
+    change) clears the stack, which retires this worker between jobs too."""
     global _prio_running
     try:
         while True:
             with _prio_lock:
                 if not _prio_queue:
                     return
-                full, size, mtime, width, kind, thumb_path = _prio_queue.popleft()
+                thumb_path = _prio_queue.pop()
+                full, size, mtime, width, kind = _prio_pending[thumb_path]
             try:
                 # stat fresh: a file that vanished since the request is
                 # skipped; a replaced file warms under the key /thumb will
@@ -428,7 +448,7 @@ def _prio_worker() -> None:
                 log_error("[THUMB] priority pass failed: %r" % (exc,), "THUMB")
             finally:
                 with _prio_lock:
-                    _prio_pending.discard(thumb_path)
+                    _prio_pending.pop(thumb_path, None)
     finally:
         with _prio_lock:
             _prio_running = False

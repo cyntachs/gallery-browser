@@ -113,12 +113,14 @@ _preview_saver_started: bool = False
 
 # composite warm-up pool: a fixed worker count drains the job queue (see
 # the pool comment below for the concurrency rationale). A second, smaller
-# priority queue holds the composites for the folder tiles the client is
+# LIFO stack holds the composites for the folder tiles the client is
 # actually showing (the preview-status poll reports them via `vis=`); the
-# pool workers drain it before the normal queue so visible tiles fill in
-# first while the rest of the view keeps warming in the background.
+# pool workers drain it before the normal queue — newest first, so the
+# folder the user navigated to last fills in before an older folder's
+# leftovers (recency beats stale visibility signals; same reasoning as the
+# thumb priority stack in thumbnails.py).
 _warm_queue: "queue.Queue" = queue.Queue()
-_comp_prio_queue: "queue.Queue" = queue.Queue()
+_comp_prio_queue: "queue.LifoQueue" = queue.LifoQueue()
 _warm_pool: list = []
 _warm_pool_lock: threading.Lock = threading.Lock()
 _WARM_WORKERS_MAX: int = 8
