@@ -202,20 +202,29 @@ def _probe_one(item: tuple):
     return None
 
 
-def ensure_durations(items: list) -> dict:
+def ensure_durations(items: list, probe_limit: int | None = None) -> dict:
     """Resolve durations for (rel, full, mtime) items, probing the misses.
 
     Returns {rel: seconds} for every item it could resolve — fresh DB hits
     plus successful probes; unresolvable videos (no ffprobe, corrupt file,
     vanished) are simply absent.  Probing runs in parallel on the shared
     pool under GENERATE_SEM, in waves of _PROBE_CHUNK, checkpointing the DB
-    after each wave so even an interrupted pass keeps its results."""
+    after each wave so even an interrupted pass keeps its results.
+
+    `probe_limit` bounds how many MISSING items are probed (None = all of
+    them).  DB hits are always resolved regardless of the limit — only the
+    probing is capped.  The gallery request path uses it so one
+    /api/gallery?sort=duration call cannot monopolise the probe pool on a
+    cold library (review M2); the POST /api/durations endpoint passes no
+    limit (its batch is already capped by BATCH_MAX)."""
     if not items or not FFPROBE:
         return {}
     result = get_many([(rel, mtime) for rel, _full, mtime in items])
     missing = [item for item in items if item[0] not in result]
     if not missing:
         return result
+    if probe_limit is not None:
+        missing = missing[:probe_limit]
     executor = _get_executor()
     for i in range(0, len(missing), _PROBE_CHUNK):
         wave = missing[i:i + _PROBE_CHUNK]

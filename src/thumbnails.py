@@ -19,15 +19,17 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from collections import deque
 from typing import Optional
 
 from .config import (
     THUMB_DIR,
     MAX_THUMB_BYTES,
-    ensure_cache_dirs,
+    MAX_ARTIFACT_AGE_DAYS,
     get_config,
     is_nonempty_file,
+    prune_stale_artifacts,
 )
 from .log import log_error
 
@@ -62,6 +64,23 @@ _thumb_lock_pool: list = [threading.Lock() for _ in range(_LOCK_POOL_SIZE)]
 # per-output lock -> this semaphore.
 GENERATE_SEM: threading.BoundedSemaphore = threading.BoundedSemaphore(
     max(2, 2 * (os.cpu_count() or 2)))
+
+# The thumbnail cache directory only needs creating once per process.  It
+# is touched from the request path (get_thumb_cache_path() runs per /thumb
+# miss and per warm job), so it must stay a cheap no-op after first use
+# instead of an os.makedirs() syscall per call (review finding M5 — same
+# pattern as preview.py's _ensure_comp_dir).  If the directory is removed
+# out-of-band, generate_thumb()'s cold path recreates it, so generation
+# still self-heals.
+_thumb_dir_ready: bool = False
+_thumb_dir_lock: threading.Lock = threading.Lock()
+
+# Cache hygiene (review M3): the THUMB_DIR sweep runs at most once per
+# _SWEEP_INTERVAL; the timestamp check is re-done under the lock so
+# concurrent callers cannot pile up sweeps.
+_SWEEP_INTERVAL: float = 6 * 3600.0   # seconds between THUMB_DIR sweeps
+_last_sweep: float = 0.0              # time.time() of the last sweep
+_sweep_lock: threading.Lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -166,11 +185,28 @@ def generate_thumb(full_path: str, size: int, mtime: float,
 # 3. Utility functions / helpers
 # ---------------------------------------------------------------------------
 
+def _ensure_thumb_dir() -> None:
+    """Create the thumbnail cache directory once per process (see the
+    comment on _thumb_dir_ready above).  Replaces the per-call
+    ensure_cache_dirs() in get_thumb_cache_path() — that ran an
+    os.makedirs() syscall on every thumbnail cache lookup (M5).  Direct
+    os.makedirs (like preview.py's _ensure_comp_dir) so the module's own
+    THUMB_DIR binding is what gets created."""
+    global _thumb_dir_ready
+    if _thumb_dir_ready:
+        return
+    with _thumb_dir_lock:
+        if _thumb_dir_ready:
+            return
+        os.makedirs(THUMB_DIR, exist_ok=True)
+        _thumb_dir_ready = True
+
+
 def get_thumb_cache_path(rel_path: str, size: int, mtime: float,
                          width: int, kind: str) -> str:
     """Deterministic cache path for a thumbnail of `rel_path` at `width`
     (same inputs always give the same file — content-independent cache)."""
-    ensure_cache_dirs()
+    _ensure_thumb_dir()   # once per process (M5), not a syscall per lookup
     digest = hashlib.sha1(
         f"{rel_path}|{size}|{int(mtime)}|{width}|{kind}".encode("utf-8")
     ).hexdigest()
@@ -360,6 +396,29 @@ def cancel_thumb_warm() -> None:
     with _prio_lock:
         _prio_queue.clear()
         _prio_pending.clear()
+
+
+def sweep_thumb_cache() -> None:
+    """Delete orphaned thumbnails so cache/thumbs/ cannot grow without
+    bound (review M3).
+
+    Every in-place file edit, every thumb_width change and every vanished
+    file orphans the old artifact (the cache key embeds all of them), and
+    nothing else ever removes it.  Deletion policy lives in
+    config.prune_stale_artifacts(); this wrapper only adds the rate gate.
+
+    Time-gated to at most one sweep per _SWEEP_INTERVAL (re-checked under
+    the lock so concurrent callers cannot pile up), and never raises —
+    called from the background rescan thread after each scan install."""
+    global _last_sweep
+    if time.time() - _last_sweep < _SWEEP_INTERVAL:
+        return
+    with _sweep_lock:
+        # re-check under the lock: another thread may have swept already
+        if time.time() - _last_sweep < _SWEEP_INTERVAL:
+            return
+        _last_sweep = time.time()
+        prune_stale_artifacts(THUMB_DIR, MAX_ARTIFACT_AGE_DAYS * 86400)
 
 
 # ---------------------------------------------------------------------------

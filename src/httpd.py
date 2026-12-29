@@ -61,7 +61,7 @@ from .ctime import creation_time
 from .durations import BATCH_MAX, ensure_durations, get_many
 from .log import log_error, log_warn
 from .preview import (COMP_DIR, composite_exists, get_composite_path,
-                      generate_composite)
+                      generate_composite, sweep_composite_cache)
 from .scan import clear_scan_cache, get_gallery
 from .thumbnails import FFMPEG, enqueue_thumb_priority, get_thumb_cache_path
 
@@ -395,6 +395,9 @@ def _warm_worker() -> None:
                 _comp_prio_queue.task_done()
             else:
                 _warm_queue.task_done()
+        # M3: prune orphaned composites — rate-gated (~free unless a sweep
+        # is due) and on this background worker, never on a request thread
+        sweep_composite_cache()
 
 
 def _ensure_warm_pool() -> None:
@@ -546,7 +549,10 @@ def _parse_range_header(header, size):
             # suffix range: the last N bytes
             n = int(last_text)
             if n <= 0:
-                malformed += 1
+                # a 0-byte suffix range can never be satisfiable — drop the
+                # spec. It was already counted in `parsed` above, so a
+                # request whose specs are all unsatisfiable still answers
+                # 416 rather than being ignored with a full 200.
                 continue
             start = max(0, size - n)
             end = size - 1
@@ -890,19 +896,27 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             asset_stats = os.stat(asset_path)
-            with open(asset_path, "rb") as asset_file:
-                body = asset_file.read()
         except OSError:
             self.send_error_json(404, "web asset missing (incomplete install?)")
             return
         etag = '"%x-%x"' % (asset_stats.st_mtime_ns, asset_stats.st_size)
         if_none_match = self.headers.get("If-None-Match")
         if if_none_match and (if_none_match.strip() == "*" or etag in if_none_match):
+            # 304 WITHOUT reading the body (perf M4): the ETag is derived
+            # from the stat alone, so a revalidation costs one stat + a few
+            # headers instead of a full read of the bundle — and revalidation
+            # happens on every navigation by design (see above).
             self.send_response(304)
             self.send_header("ETag", etag)
             if self.close_connection:
                 self.send_header("Connection", "close")
             self.end_headers()
+            return
+        try:
+            with open(asset_path, "rb") as asset_file:
+                body = asset_file.read()
+        except OSError:
+            self.send_error_json(404, "web asset missing (incomplete install?)")
             return
         self.send_response_body(200, body, content_type,
                    extra_headers={"ETag": etag,
