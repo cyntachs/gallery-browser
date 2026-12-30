@@ -228,3 +228,5 @@ node_modules/
 config.json
 cache/
 debug_run.cmd
+.plans/
+.reviews/
