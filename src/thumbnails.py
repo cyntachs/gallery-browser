@@ -446,6 +446,18 @@ _prio_pending: dict = {}              # cache path -> job tuple (dedupe/bump)
 _prio_running = False
 
 
+def _ensure_prio_worker_locked() -> None:
+    """Caller must hold _prio_lock.  CR-002: every append path ends here,
+    so a queued job can never outlive its last worker — the worker retires
+    by clearing the flag in the SAME lock hold as its final empty-stack
+    observation, hence an append after that observation always spawns."""
+    global _prio_running
+    if _prio_queue and not _prio_running:
+        _prio_running = True
+        threading.Thread(target=_prio_worker, daemon=True,
+                         name="thumb-prio").start()
+
+
 def enqueue_thumb_priority(full_path: str, size: int, mtime: int,
                            width: int, kind: str) -> None:
     """Queue a high-priority thumbnail for a file the client is showing.
@@ -463,35 +475,52 @@ def enqueue_thumb_priority(full_path: str, size: int, mtime: int,
     if is_nonempty_file(thumb_path):
         return
     job = (full_path, int(size), int(mtime), width, kind)
-    global _prio_running
     with _prio_lock:
         if thumb_path in _prio_pending:
-            try:
-                _prio_queue.remove(thumb_path)   # bump: rise to the stack top
-            except ValueError:
-                return                           # already generating it
+            if thumb_path in _prio_queue:
+                # bump: rise to the stack top (queued, not in-flight —
+                # in-flight jobs are not in the stack)
+                _prio_queue.remove(thumb_path)
+                _prio_queue.append(thumb_path)
+            # else: already generating it — the next retry hits the cache
+            # when the run lands; nothing to queue
+        elif len(_prio_queue) < PRIO_QUEUE_MAX:
+            _prio_pending[thumb_path] = job
             _prio_queue.append(thumb_path)
-            return
-        if len(_prio_queue) >= PRIO_QUEUE_MAX:
-            return                               # bounded; low pass covers rest
-        _prio_pending[thumb_path] = job
-        _prio_queue.append(thumb_path)
-        if not _prio_running:
-            _prio_running = True
-            threading.Thread(target=_prio_worker, daemon=True,
-                             name="thumb-prio").start()
+        # bounded; the low-priority pass covers the rest.  CR-002: every
+        # append path ends with the worker guarantee in this same lock
+        # hold, so a queued job can never be left without a worker.
+        _ensure_prio_worker_locked()
 
 
 def _prio_worker() -> None:
     """Drain the priority stack until empty, then retire (the next enqueue
     starts a fresh worker). The NEWEST queued job pops first, so the folder
-    the user navigated to last fills in before older bursts. Cancel (root
-    change) clears the stack, which retires this worker between jobs too."""
+    the user navigated to last fills in before older bursts. Stops between
+    jobs when superseded (root change / new scan bumped _warm_gen — CR-004),
+    dropping the stack exactly like cancel_thumb_warm(): lossless, because a
+    rescan's low-priority pass re-covers every entry and the client's
+    retries re-enqueue visible tiles."""
     global _prio_running
+    with _warm_lock:
+        gen = _warm_gen          # the token this worker is valid for
     try:
         while True:
+            with _warm_lock:
+                superseded = _warm_gen != gen
+            if superseded:
+                with _prio_lock:
+                    _prio_queue.clear()
+                    _prio_pending.clear()
+                    # CR-004: retire in the same lock hold as the final
+                    # observation — no stranding
+                    _prio_running = False
+                return
             with _prio_lock:
                 if not _prio_queue:
+                    # CR-002: flag cleared in the SAME lock hold as the
+                    # empty observation (an enqueue paired with it spawns)
+                    _prio_running = False
                     return
                 thumb_path = _prio_queue.pop()
                 full, size, mtime, width, kind = _prio_pending[thumb_path]
@@ -510,7 +539,7 @@ def _prio_worker() -> None:
                     _prio_pending.pop(thumb_path, None)
     finally:
         with _prio_lock:
-            _prio_running = False
+            _prio_running = False   # safety net for unexpected exits
 
 
 def _warm_worker(root: str, gen: int, jobs: list, width: int) -> None:
