@@ -351,7 +351,7 @@ def _warm_worker() -> None:
             if not from_prio:
                 _warm_queue.task_done()
             break
-        build_ok = None            # None = nothing to build (empty folder)
+        build_ok = None            # None = nothing to build (empty folder) — NOT "raised" (CR-003)
         job_folder_mtime = -1
         try:
             # Unpack inside the try: a malformed job must raise, not kill
@@ -369,7 +369,10 @@ def _warm_worker() -> None:
                 width = int(get_config()["preview_width"])
                 build_ok = generate_composite(full, items, root, width) is not None
         except Exception:
-            pass  # the composite is an optimization — never fatal
+            # CR-003: a raised build is a failed build — mark the folder
+            # terminal-failed (mtime-gated) as pre-branch code did. None
+            # stays reserved for "nothing to build" (empty item list).
+            build_ok = False
         finally:
             if isinstance(job, (tuple, list)) and job:
                 job_folder = job[0]
