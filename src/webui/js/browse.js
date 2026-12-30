@@ -25,7 +25,7 @@ import { qs, state, settings, api, PAGE, statusEl,
          previewsWarming, setPreviewsWarming,
          setLoading, setMoreLoading } from "./core.js";
 import { renderGrid, appendEntries, resetGrid, reprimedPreviews,
-         reprimeReady } from "./cards.js";
+         reprimeReady, visiblePreviewRels } from "./cards.js";
 
 /* ---------------- navigation / loading ---------------- */
 
@@ -79,7 +79,7 @@ export async function load(){
       state.entries = response.entries;
       state.total = response.total;
     } else {
-      const response = await api("/api/browse?path=" + encodeURIComponent(state.path) + "&preview=" + (settings.folder_preview ? "1" : "0"));
+      const response = await api("/api/browse?path=" + encodeURIComponent(state.path));
       if(id !== reqSeq) return;
       state.entries = response.entries;
     }
@@ -289,8 +289,12 @@ async function pollPreviewStatus(){
   }
   const path = state.path;   // captured for the staleness check below
   const seq = reqSeq;
+  // report the visible folder tiles so their composites are generated
+  // first (server-side priority queue; capped, comma-joined)
+  const vis = visiblePreviewRels().slice(0, 80).join(",");
   try{
-    const response = await api("/api/preview-status?path=" + encodeURIComponent(path));
+    const response = await api("/api/preview-status?path=" + encodeURIComponent(path)
+      + (vis ? "&vis=" + encodeURIComponent(vis) : ""));
     if(path !== state.path || seq !== reqSeq) return;   // view changed in flight
     setPreviewsWarming(response.warming);
     // Show each preview as soon as its own composite is ready — don't

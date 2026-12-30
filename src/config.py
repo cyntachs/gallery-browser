@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 
 from .log import log_warn
 
@@ -63,6 +64,15 @@ MIME_BY_EXT: dict = {
 # hard safety caps for generated artefacts / index size
 MAX_SCAN_ENTRIES: int = 100000
 MAX_THUMB_BYTES: int = 8 * 1024 * 1024
+# Cache hygiene (review M3): generated artefacts (thumbnails, folder
+# composites) are keyed by content-independent stamps, so every in-place
+# file edit, width change or vanished file orphans the old artefact —
+# nothing else ever removes it.  The warm passes sweep artefacts whose
+# mtime (= generation time; access times are not reliable on Windows) is
+# older than this, so cache/ cannot grow without bound.  A swept artefact
+# is regenerated on demand (the priority queues) or by the next warm pass,
+# so a false positive costs one ffmpeg run — not a missing image.
+MAX_ARTIFACT_AGE_DAYS: int = 30
 
 # ---------------------------------------------------------------------------
 # per-user UI settings (persisted in config.json under "settings")
@@ -205,8 +215,43 @@ def is_nonempty_file(path: str) -> bool:
 
 def ensure_cache_dirs() -> None:
     """Create cache/ and cache/thumbs/ (no-op when they already exist)."""
-    # THUMB_DIR lives inside CACHE_DIR, so creating it creates both.
+    # THUMB_DIR lives inside CACHE_DIR, so creating it creates CACHE_DIR too.
     os.makedirs(THUMB_DIR, exist_ok=True)
+
+
+def prune_stale_artifacts(dir_path: str, max_age_seconds: float,
+                          part_max_age_seconds: float = 3600.0) -> int:
+    """Delete artefacts older than `max_age_seconds` from `dir_path` (plus
+    ".part" leftovers older than `part_max_age_seconds`); returns the number
+    removed.  Never raises — cache hygiene is best-effort (convention 10).
+
+    Age is judged by the file's mtime (= generation time): access times are
+    not reliable on Windows, and generation time is exactly what identifies
+    orphans — a still-valid artefact's mtime is refreshed whenever it is
+    regenerated, and the warm passes regenerate everything currently in the
+    scan.  The generous ".part" window protects an encode that is in flight
+    right now (a crash mid-encode leaves the artefact behind forever)."""
+    removed = 0
+    try:
+        names = os.listdir(dir_path)
+    except OSError:
+        return 0                     # directory missing/removed — nothing to do
+    now = time.time()
+    for name in names:
+        full_path = os.path.join(dir_path, name)
+        try:
+            file_stats = os.stat(full_path)
+        except OSError:
+            continue                 # vanished mid-sweep — nothing to remove
+        age_limit = (part_max_age_seconds if name.endswith(".part")
+                     else max_age_seconds)
+        if now - file_stats.st_mtime > age_limit:
+            try:
+                os.remove(full_path)
+                removed += 1
+            except OSError:
+                pass                 # in use / already gone — next sweep retries
+    return removed
 
 
 def get_real_root() -> str:
@@ -228,9 +273,13 @@ def safe_resolve(rel: object) -> tuple:
     else:
         full = os.path.realpath(os.path.join(root, rel))
     if full != root:
-        # For a bare-"/" root, root + os.sep would be "//" and match
-        # nothing, so every path (i.e. everything) would be rejected.
-        if root != os.sep and not full.startswith(root + os.sep):
+        # The containment prefix must not gain a second separator when the
+        # root already ends with one: for a bare-"/" root, "/" + os.sep
+        # would be "//", and for a Windows drive root ("C:\") it would be
+        # "C:\\" — both match nothing, so every path (i.e. everything)
+        # under the root would be rejected (review finding H2).
+        root_prefix = root if root.endswith(os.sep) else root + os.sep
+        if not full.startswith(root_prefix):
             return None, None
     try:
         rel_clean = os.path.relpath(full, root).replace(os.sep, "/")

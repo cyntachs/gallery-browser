@@ -29,9 +29,11 @@ from __future__ import annotations
 import hashlib
 import os
 import threading
+import time
 from typing import Optional
 
-from .config import CACHE_DIR, MAX_THUMB_BYTES, is_nonempty_file
+from .config import (CACHE_DIR, MAX_THUMB_BYTES, MAX_ARTIFACT_AGE_DAYS,
+                     is_nonempty_file, prune_stale_artifacts)
 from .thumbnails import FFMPEG, _run, generate_thumb
 
 
@@ -57,6 +59,14 @@ _lock_pool: list = [threading.Lock() for _ in range(_LOCK_POOL_SIZE)]
 # cheap no-op after first use instead of an os.makedirs() syscall per call.
 _comp_dir_ready: bool = False
 _comp_dir_lock: threading.Lock = threading.Lock()
+
+# Cache hygiene (review M3): the COMP_DIR sweep runs at most once per
+# _SWEEP_INTERVAL; the timestamp check is re-done under the lock so the
+# warm-pool workers (up to _WARM_WORKERS_MAX of them) cannot pile up
+# concurrent sweeps.
+_SWEEP_INTERVAL: float = 6 * 3600.0   # seconds between COMP_DIR sweeps
+_last_sweep: float = 0.0              # time.time() of the last sweep
+_sweep_lock: threading.Lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +101,12 @@ def generate_composite(folder: str, items: list, root: str,
         # Build into a temp path, then atomically rename into place.  The
         # file is only ever visible to readers in its complete form.
         part_path = out_path + ".part"
+        # COMP_DIR is created once per process (_ensure_comp_dir); if it was
+        # removed out-of-band (cache cleanup, manual deletion) ffmpeg cannot
+        # create its .part output inside a missing directory.  Recreate it
+        # here — cold path only, so the extra syscall is irrelevant — and
+        # generation self-heals instead of failing until restart.
+        os.makedirs(COMP_DIR, exist_ok=True)
         if os.path.exists(part_path):
             try:
                 os.remove(part_path)
@@ -146,7 +162,11 @@ def generate_composite(folder: str, items: list, root: str,
             # explicit output format: the ".part" suffix hides the ".jpg"
             # extension, and ffmpeg can't guess the muxer from ".part"
             # alone (it aborts with "Unable to choose an output format").
-            "-f", "image2", part_path]
+            # "-update 1" pins single-image write semantics: without it the
+            # image2 muxer warns "Use a pattern such as %03d ... to write a
+            # single image" on every ".part" output before falling back to
+            # single-image mode.
+            "-f", "image2", "-update", "1", part_path]
         try:
             _run(cmd, timeout=30)
         except Exception:
@@ -206,6 +226,28 @@ def _ensure_comp_dir() -> None:
             return
         os.makedirs(COMP_DIR, exist_ok=True)
         _comp_dir_ready = True
+
+
+def sweep_composite_cache() -> None:
+    """Delete orphaned composites so cache/fpcomp/ cannot grow without
+    bound (review M3) — mirror of thumbnails.sweep_thumb_cache().
+
+    The composite key embeds the folder's item list and the preview width:
+    every file added/removed/edited inside a folder, and every width
+    change, orphans the old composite, and nothing else removes it.  The
+    warm-pool worker in httpd.py calls this after jobs; it is time-gated to
+    at most one sweep per _SWEEP_INTERVAL (re-checked under the lock) and
+    never raises.  A swept composite is rebuilt on the next /preview visit
+    or preview-status poll, so a false positive costs one ffmpeg run."""
+    global _last_sweep
+    if time.time() - _last_sweep < _SWEEP_INTERVAL:
+        return
+    with _sweep_lock:
+        # re-check under the lock: another worker may have swept already
+        if time.time() - _last_sweep < _SWEEP_INTERVAL:
+            return
+        _last_sweep = time.time()
+        prune_stale_artifacts(COMP_DIR, MAX_ARTIFACT_AGE_DAYS * 86400)
 
 
 def _get_lock_for(path: str) -> threading.Lock:

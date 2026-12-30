@@ -278,10 +278,11 @@ export function setPreviewsWarming(count){
 }
 
 /* ---------------- loading state ----------------
- * The non-blocking "working" indicator for slow fetches. The obvious case
- * is opening a folder with hundreds of subfolders: the server must scan
- * every subfolder (folder previews) before /api/browse can answer, so the
- * click-to-render gap can be several seconds with nothing on screen.
+ * The non-blocking "working" indicator for slow fetches. Since the browse
+ * endpoint stopped walking sub-folders (their preview lists are discovered
+ * by the server's warm pool in the background), the only cost of opening a
+ * folder is the scandir + sort of the opened folder itself — the indicator
+ * covers that residual fetch.
  *
  *   setLoading(true, "…")  → shows the #loading overlay (spinner + text)
  *                            and a "loading…" note in the status bar

@@ -36,7 +36,7 @@ from .config import (
     set_value,
 )
 from .httpd import Handler, QuietThreadingHTTPServer
-from .log import log_warn
+from .log import log_warn, set_debug
 from .scan import prescan
 from .thumbnails import FFMPEG
 
@@ -57,7 +57,13 @@ def main() -> int:
     parser.add_argument("--host", help="interface to bind (127.0.0.1 or 0.0.0.0)")
     parser.add_argument("--open", action="store_true",
                         help="open the web UI in a browser on start")
+    parser.add_argument("--debug", action="store_true",
+                        help="verbose [DBG] logging to stderr")
     args = parser.parse_args()   # usage errors exit 2 (argparse)
+
+    # flip the process-wide debug gate before anything else runs, so debug
+    # output emitted during startup (config load, prescan) is captured too
+    set_debug(args.debug)
 
     load_config()
     if args.root:
@@ -105,6 +111,9 @@ def main() -> int:
     print(f"  cache:   {CACHE_DIR}")
     print(f"  ffmpeg:  {'available (video posters + image scaling)' if FFMPEG else 'not found (optional; video previews still work in-browser)'}")
     print(f"  open:    {url}")
+    if args.debug:
+        # tell the operator why stderr may get noisy (convention 11)
+        print("  debug:   on (verbose [DBG] lines on stderr)")
     print("  stop with Ctrl+C")
 
     if args.open:

@@ -71,6 +71,7 @@ from .ctime import creation_time
 from .durations import (cancel_warm, ensure_durations, full_path, get_many,
                         start_warm)
 from .log import log_error
+from .thumbnails import cancel_thumb_warm, start_thumb_warm, sweep_thumb_cache
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +81,16 @@ from .log import log_error
 CACHE_VERSION: int = 3   # v3 stores the per-dir maps used by the incremental
                          # rescan (v1/v2 caches are rejected → one-time rescan)
 _SORT_CACHE_MAX: int = 64  # distinct (filter,kind,sort,dir) results to keep
+
+# M2: bound on how many videos ONE gallery request may probe synchronously
+# (sort=duration).  Probing runs on the shared probe pool under GENERATE_SEM,
+# but the request thread still waits for it — on a cold library (the
+# background warmer has not filled durations.db yet) probing every video here
+# would block the request for minutes.  DB hits are always resolved; only the
+# probing is capped, and unprobed videos sort as unknown (-1).  The warmer
+# and the client's POST /api/durations keep filling the DB either way, so
+# later requests see more resolved lengths.
+_DUR_REQUEST_PROBE_MAX: int = 100
 
 _mem = None      # {"root","t","entries","direct","dirs","mtime","_gen"}
 _mem_lock: threading.Lock = threading.Lock()
@@ -200,6 +211,51 @@ def _walk_full(root: str, max_entries: int = MAX_SCAN_ENTRIES) -> tuple:
     return flat, direct, dirs
 
 
+def _refresh_media_stats(dir_path: str, entries: list) -> list:
+    """Refresh the stamps of one directory's media entries (review M1).
+
+    A directory's mtime only moves when its *entries* change (add/remove/
+    rename) — overwriting a file's content, or touching it, leaves the
+    directory's mtime untouched.  The incremental rescan therefore skips
+    such a directory entirely, and a file edited in place would keep the
+    stale size/mtime from the previous walk (thumbnails and durations
+    self-heal — they are keyed by the file's own mtime — but the index
+    metadata, and the size/ctime sorts built on it, would not).  This
+    re-stats the directory's media files — one os.stat per file, no scandir,
+    no relpath — replacing entries whose stamp changed and dropping ones
+    that vanished (the same treatment the re-walk gives them).
+
+    Runs only on the background rescan thread, so the extra syscalls never
+    sit in a request.  The previous state's lists are never mutated in
+    place: a changed or dropped entry produces a fresh list (changed files
+    get fresh entry dicts), preserving the consistency invariant
+    _schedule_disk_write() relies on; when nothing changed the original
+    list object is returned as-is.  Residual limitation: an edit landing
+    between two rescans is picked up by the next one (<= scan_ttl) — the
+    same latency every other change has."""
+    result: list = []
+    changed = False                     # nothing changed -> return `entries` itself
+    for entry in entries:
+        full_path = os.path.join(dir_path, entry["name"])
+        try:
+            file_stats = os.stat(full_path)
+        except OSError:
+            changed = True              # vanished/inaccessible — the fresh
+            continue                    # list simply omits it
+        if (file_stats.st_size == entry["size"]
+                and int(file_stats.st_mtime) == entry["mtime"]):
+            result.append(entry)        # untouched — reuse the old entry object
+            continue
+        changed = True
+        result.append(dict(entry,
+                           size=file_stats.st_size,
+                           mtime=int(file_stats.st_mtime),
+                           # ctime follows creation_time() so the entry stays
+                           # correct if birth-time detection is ever restored
+                           ctime=creation_time(full_path, file_stats)))
+    return result if changed else entries
+
+
 def _rescan_incremental(root: str, prev_direct: dict, prev_dirs: dict,
                         max_entries: int = MAX_SCAN_ENTRIES) -> tuple:
     """Re-walk only what changed since the previous walk (perf H3).
@@ -211,7 +267,11 @@ def _rescan_incremental(root: str, prev_direct: dict, prev_dirs: dict,
     Directories whose mtime (and ancestor chain) is unchanged keep their
     old entry lists untouched; a directory that vanished has its whole
     subtree dropped.  Returns (flat, direct, dirs) like _walk_full().
-    """
+
+    A directory mtime cannot reveal in-place file edits (review M1), so
+    unchanged directories get their media entries' stamps refreshed with a
+    per-file stat pass instead (_refresh_media_stats) — background-thread
+    work, never in a request."""
     direct = dict(prev_direct)
     dirs = dict(prev_dirs)
     # previous walk's tree, indexed parent dir → [child dirs]
@@ -244,6 +304,11 @@ def _rescan_incremental(root: str, prev_direct: dict, prev_dirs: dict,
             # valid; still check every child, since a child's own mtime
             # can change without the parent's
             dirs[dir_path] = mtime
+            # M1: the directory mtime cannot reveal in-place file edits —
+            # refresh the stamps of this directory's media entries with a
+            # per-file stat pass (background thread only)
+            direct[dir_path] = _refresh_media_stats(
+                dir_path, direct.get(dir_path, []))
             stack.extend(children_of.get(dir_path, []))
             continue
         dirs[dir_path] = mtime
@@ -341,9 +406,13 @@ def get_gallery(root: str, filter_text: str = "", offset: int = 0,
             # then sort enriched COPIES so the shared scan state stays
             # untouched.  Videos without a resolvable length keep no "dur"
             # key and sort as -1 (clustered, direction-flipped).
+            # M2: only a bounded batch of the misses is probed here — the
+            # request thread must not wait for a full-library probe on a
+            # cold durations.db (see _DUR_REQUEST_PROBE_MAX).
             dur_map = ensure_durations(
                 [(entry["rel"], full_path(root, entry["rel"]), entry["mtime"])
-                 for entry in filtered if entry.get("kind") == "video"])
+                 for entry in filtered if entry.get("kind") == "video"],
+                probe_limit=_DUR_REQUEST_PROBE_MAX)
             filtered = [{**entry, "dur": dur_map[entry["rel"]]}
                         if entry["rel"] in dur_map else entry
                         for entry in filtered]
@@ -389,6 +458,7 @@ def clear_scan_cache() -> None:
         _mem = None
     _clear_sort_cache()
     cancel_warm()          # a duration pass for the old root must not outlive it
+    cancel_thumb_warm()    # ditto for the thumbnail warm pass
     try:
         os.remove(SCAN_CACHE_PATH)
     except OSError:
@@ -604,6 +674,8 @@ def _rescan_worker(root: str) -> None:
         _clear_sort_cache()
         _schedule_disk_write()
         start_warm(root, flat, scan_gen)   # fill the duration DB in the background
+        start_thumb_warm(root, flat, scan_gen)   # fill the thumb cache too
+        sweep_thumb_cache()   # M3: prune orphaned thumbs (rate-gated, this thread)
     except Exception as exc:
         log_error("[SCAN] background rescan failed: %r" % (exc,))
     finally:
@@ -664,6 +736,7 @@ def _load_entries(root: str, now: float, ttl: float) -> tuple:
         _clear_sort_cache()
         _schedule_disk_write()
         start_warm(root, entries, gen)
+        start_thumb_warm(root, entries, gen)
         return entries, gen
 
     with _mem_lock:
@@ -675,6 +748,7 @@ def _load_entries(root: str, now: float, ttl: float) -> tuple:
         # filling after a restart too (the stale branch refreshes via
         # _rescan_async, whose worker warms the new state itself).
         start_warm(root, disk["entries"], disk["_gen"])
+        start_thumb_warm(root, disk["entries"], disk["_gen"])
         return disk["entries"], disk["_gen"]
     _rescan_async(root)                # stale on-disk cache: serve + refresh
     return disk["entries"], disk["_gen"]
