@@ -114,8 +114,8 @@ _preview_saver_started: bool = False
 # composite warm-up pool: a fixed worker count drains the job queue (see
 # the pool comment below for the concurrency rationale). A second, smaller
 # LIFO stack holds the composites for the folder tiles the client is
-# actually showing (the preview-status poll reports them via `vis=`); the
-# pool workers drain it before the normal queue — newest first, so the
+# actually showing (the preview-status poll reports them via `vis=`); a
+# DEDICATED priority worker drains it (CR-001) — newest first, so the
 # folder the user navigated to last fills in before an older folder's
 # leftovers (recency beats stale visibility signals; same reasoning as the
 # thumb priority stack in thumbnails.py).
@@ -124,6 +124,12 @@ _comp_prio_queue: "queue.LifoQueue" = queue.LifoQueue()
 _warm_pool: list = []
 _warm_pool_lock: threading.Lock = threading.Lock()
 _WARM_WORKERS_MAX: int = 8
+# CR-001: the priority stack is drained by a dedicated worker spawned on
+# demand (thumbnails.py's thumb-prio pattern), never by the warm-pool
+# workers — those park on _warm_queue.get() and would never see priority
+# jobs enqueued after the normal queue drained (the common steady state).
+_comp_prio_running: bool = False   # True while the priority drain worker is alive
+_comp_prio_lock: threading.Lock = threading.Lock()  # guards the flag; makes retire atomic
 
 # /api/browse response cache (perf review M4):
 # Every /api/browse request used to re-stat each entry and call
@@ -309,10 +315,15 @@ def _reset_preview_state() -> None:
         _preview_failed.clear()
     with _browse_cache_lock:
         _browse_cache.clear()
-    for _q in (_warm_queue, _comp_prio_queue):
-        while True:   # discard queued-but-unstarted warm jobs
+    while True:   # discard queued-but-unstarted warm jobs
+        try:
+            _warm_queue.get_nowait()
+        except queue.Empty:
+            break
+    with _comp_prio_lock:   # CR-001: drain under the worker's retire lock so
+        while True:         # its empty()→get_nowait() cannot race this drain
             try:
-                _q.get_nowait()
+                _comp_prio_queue.get_nowait()
             except queue.Empty:
                 break
     try:
@@ -333,74 +344,115 @@ def _reset_preview_state() -> None:
 # 3. Composite warm-up pool
 # ---------------------------------------------------------------------------
 
-def _warm_worker() -> None:
-    """One pool worker: drain (folder, root, items) jobs and build each
-    composite.  `items` may be None — a DISCOVERY job: the worker computes
-    the item list (the walk) here, off the request path, then builds.
+def _run_composite_job(job) -> None:
+    """Build one queued composite and settle its bookkeeping.  Shared by the
+    warm-pool workers and the priority drain worker (CR-001).  `items` may
+    be None — a DISCOVERY job: the walk happens here, off the request path.
     generate_composite() is idempotent and per-output locked, so it is safe
     to run alongside on-demand /preview requests for the same folder."""
+    build_ok = None            # None = nothing to build (empty folder) — NOT "raised" (CR-003)
+    job_folder_mtime = -1
+    try:
+        # Unpack inside the try: a malformed job must raise, not kill
+        # the worker (the pool never heals) and strand the folder in
+        # _warming forever.
+        full, root, items = job
+        if items is None:
+            # discovery job: walk the folder here (in the background)
+            # and persist the item list for later fast paths
+            items = get_current_items(full, root, 4)
+        if items:
+            # The composite is displayed in a ~190-250 CSS px card; the
+            # preview_width default (480 px) keeps it sharp on retina
+            # screens while staying a few KB even for big originals.
+            width = int(get_config()["preview_width"])
+            build_ok = generate_composite(full, items, root, width) is not None
+    except Exception:
+        # CR-003: a raised build is a failed build — mark the folder
+        # terminal-failed (mtime-gated) as pre-branch code did. None
+        # stays reserved for "nothing to build" (empty item list).
+        build_ok = False
+    finally:
+        if isinstance(job, (tuple, list)) and job:
+            job_folder = job[0]
+            with _preview_lock:
+                _warming.discard(job_folder)
+                # H1: only a genuinely failed build marks the folder
+                # terminal-failed; a success clears any stale mark and
+                # an empty folder (build_ok None) is simply "nothing to
+                # preview".
+                if build_ok:
+                    _preview_failed.pop(job_folder, None)
+                elif build_ok is False:
+                    try:
+                        job_folder_mtime = int(os.stat(job_folder).st_mtime)
+                    except OSError:
+                        job_folder_mtime = -1
+                    _preview_failed[job_folder] = job_folder_mtime
+                cache_entry = _preview_cache.get(job_folder)
+                if cache_entry:
+                    cache_entry["warmed"] = True
+        _mark_preview_dirty()
+
+
+def _warm_worker() -> None:
+    """One pool worker: drain the normal job queue and build each composite.
+    CR-001: priority jobs go to the dedicated _comp_prio_worker — polling
+    both queues here starved them whenever the normal queue ran dry and
+    every worker parked on the blocking get()."""
     while True:
-        # visible-folder jobs first; the normal queue otherwise
-        try:
-            job = _comp_prio_queue.get_nowait()
-            from_prio = True
-        except queue.Empty:
-            job = _warm_queue.get()
-            from_prio = False
+        job = _warm_queue.get()
         if job is None:            # shutdown sentinel (reserved)
-            if not from_prio:
-                _warm_queue.task_done()
+            _warm_queue.task_done()
             break
-        build_ok = None            # None = nothing to build (empty folder) — NOT "raised" (CR-003)
-        job_folder_mtime = -1
         try:
-            # Unpack inside the try: a malformed job must raise, not kill
-            # the worker (the pool never heals) and strand the folder in
-            # _warming forever.
-            full, root, items = job
-            if items is None:
-                # discovery job: walk the folder here (in the background)
-                # and persist the item list for later fast paths
-                items = get_current_items(full, root, 4)
-            if items:
-                # The composite is displayed in a ~190-250 CSS px card; the
-                # preview_width default (480 px) keeps it sharp on retina
-                # screens while staying a few KB even for big originals.
-                width = int(get_config()["preview_width"])
-                build_ok = generate_composite(full, items, root, width) is not None
-        except Exception:
-            # CR-003: a raised build is a failed build — mark the folder
-            # terminal-failed (mtime-gated) as pre-branch code did. None
-            # stays reserved for "nothing to build" (empty item list).
-            build_ok = False
+            _run_composite_job(job)
         finally:
-            if isinstance(job, (tuple, list)) and job:
-                job_folder = job[0]
-                with _preview_lock:
-                    _warming.discard(job_folder)
-                    # H1: only a genuinely failed build marks the folder
-                    # terminal-failed; a success clears any stale mark and
-                    # an empty folder (build_ok None) is simply "nothing to
-                    # preview".
-                    if build_ok:
-                        _preview_failed.pop(job_folder, None)
-                    elif build_ok is False:
-                        try:
-                            job_folder_mtime = int(os.stat(job_folder).st_mtime)
-                        except OSError:
-                            job_folder_mtime = -1
-                        _preview_failed[job_folder] = job_folder_mtime
-                    cache_entry = _preview_cache.get(job_folder)
-                    if cache_entry:
-                        cache_entry["warmed"] = True
-            _mark_preview_dirty()
-            if from_prio:
-                _comp_prio_queue.task_done()
-            else:
-                _warm_queue.task_done()
+            _warm_queue.task_done()
         # M3: prune orphaned composites — rate-gated (~free unless a sweep
         # is due) and on this background worker, never on a request thread
         sweep_composite_cache()
+
+
+def _comp_prio_worker() -> None:
+    """CR-001: drain the visible-folder priority stack until empty, then
+    retire (the next priority enqueue starts a fresh worker).  Retiring
+    sets the flag in the SAME lock hold as the empty observation: a job
+    appended after the observation always finds the flag cleared and
+    spawns a new worker — no stranded job (the CR-002 pattern, applied
+    here too)."""
+    global _comp_prio_running
+    try:
+        while True:
+            with _comp_prio_lock:
+                if _comp_prio_queue.empty():
+                    _comp_prio_running = False
+                    return
+                job = _comp_prio_queue.get_nowait()
+            try:
+                _run_composite_job(job)
+            finally:
+                _comp_prio_queue.task_done()
+            # M3: prune orphaned composites (rate-gated, background thread)
+            sweep_composite_cache()
+    finally:
+        with _comp_prio_lock:
+            # safety net for unexpected exits; a dead worker with a
+            # non-empty queue self-heals on the next enqueue via
+            # _ensure_comp_prio_worker()
+            _comp_prio_running = False
+
+
+def _ensure_comp_prio_worker() -> None:
+    """CR-001: spawn the priority drain worker if none is running.  Call
+    AFTER putting the job — the put must be visible before the flag check,
+    and the worker retires under the same lock the check takes."""
+    global _comp_prio_running
+    with _comp_prio_lock:
+        if not _comp_prio_running:
+            _comp_prio_running = True
+            threading.Thread(target=_comp_prio_worker, daemon=True,
+                             name="preview-prio").start()
 
 
 def _ensure_warm_pool() -> None:
@@ -482,9 +534,16 @@ def get_folder_preview(full: str, root: str, limit: int = 4,
             _warming.add(full)
             spawn = True
     if spawn:
-        _ensure_warm_pool()
-        queue_dest = _comp_prio_queue if priority else _warm_queue
-        queue_dest.put((full, root, items))   # items None = discovery job
+        if priority:
+            # CR-001: put BEFORE the flag check — the worker's empty-stack
+            # observation and flag clear are one lock hold, so a job put
+            # here is either seen by a running worker or triggers a fresh
+            # spawn.  Priority jobs do not need the warm pool at all.
+            _comp_prio_queue.put((full, root, items))   # items None = discovery
+            _ensure_comp_prio_worker()
+        else:
+            _ensure_warm_pool()
+            _warm_queue.put((full, root, items))
     return items
 
 
